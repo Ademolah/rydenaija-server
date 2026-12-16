@@ -1,0 +1,333 @@
+import { supabaseAdmin } from '../../config/supabase.js';
+import { redlock } from '../../config/redis.js';
+import { AppError } from '../../utils/AppError.js';
+import {
+  generateFourDigitPin,
+  generateLiveTrackingToken,
+  generateTrackingCode,
+} from '../../utils/crypto.js';
+import {
+  fairBandEngine,
+  type CityCode,
+  type DeliveryMode,
+  type PackageCategory,
+  type VehicleClass,
+} from './fairband.engine.js';
+import { batchingService } from '../geo-dispatch/batching.service.js';
+import { geoService } from '../geo-dispatch/geo.service.js';
+import { getIO } from '../../sockets/index.js';
+
+
+
+export class BiddingService {
+  async createDeliveryOrder(params: {
+    senderId: string;
+    cityCode: CityCode;
+    vehicleClass: VehicleClass;
+    packageCategory: PackageCategory;
+    deliveryMode: DeliveryMode;
+    packageDescription?: string;
+    distanceKm: number;
+    senderOfferFee: number;
+    paymentMethod: 'WALLET' | 'CARD' | 'BANK_TRANSFER' | 'POD_ESCROW';
+    isPod: boolean;
+    podItemAmount?: number;
+    pickupLat: number;
+    pickupLng: number;
+    dropoffLat: number;
+    dropoffLng: number;
+    pickupAddress: string;
+    dropoffAddress: string;
+    recipientName: string;
+    recipientPhone: string;
+  }) {
+    const quote = await fairBandEngine.calculateCorridor({
+      cityCode: params.cityCode,
+      vehicleClass: params.vehicleClass,
+      packageCategory: params.packageCategory,
+      deliveryMode: params.deliveryMode,
+      distanceKm: params.distanceKm,
+    });
+
+    if (params.senderOfferFee < quote.floor || params.senderOfferFee > quote.ceiling) {
+      throw new AppError(
+        `Offer must be within FairBand corridor: ₦${quote.floor} – ₦${quote.ceiling}`,
+        400,
+        'OFFER_OUTSIDE_FAIRBAND',
+        quote
+      );
+    }
+
+    const trackingCode = generateTrackingCode();
+    const pickupPin = generateFourDigitPin();
+    const dropoffPin = generateFourDigitPin();
+    const liveTrackingToken = generateLiveTrackingToken();
+
+    const { data: delivery, error } = await supabaseAdmin
+      .from('deliveries')
+      .insert({
+        tracking_code: trackingCode,
+        city_code: params.cityCode,
+        sender_id: params.senderId,
+        status: 'FAIRBAND_OPEN',
+        delivery_mode: params.deliveryMode,
+        vehicle_class_requested: params.vehicleClass,
+        package_category: params.packageCategory,
+        package_description: params.packageDescription ?? null,
+        fairband_floor: quote.floor,
+        fairband_recommended: quote.recommended,
+        fairband_ceiling: quote.ceiling,
+        sender_offer_fee: params.senderOfferFee,
+        distance_km: params.distanceKm,
+        payment_method: params.paymentMethod,
+        is_pod: params.isPod,
+        pod_item_amount: params.isPod ? (params.podItemAmount ?? 0) : 0,
+        pickup_location: `SRID=4326;POINT(${params.pickupLng} ${params.pickupLat})` as unknown as string,
+        dropoff_location: `SRID=4326;POINT(${params.dropoffLng} ${params.dropoffLat})` as unknown as string,
+        pickup_address: params.pickupAddress,
+        dropoff_address: params.dropoffAddress,
+        recipient_name: params.recipientName,
+        recipient_phone: params.recipientPhone,
+        pickup_pin: pickupPin,
+        dropoff_pin: dropoffPin,
+        live_tracking_token: liveTrackingToken,
+      })
+      .select('*')
+      .single();
+
+    if (error || !delivery) {
+      throw new AppError('Failed to create delivery order', 500, 'DELIVERY_CREATE_FAILED', error);
+    }
+
+    // Broadcast to nearby online riders via Socket.io
+    const nearbyCouriers = await geoService.findNearbyActiveCouriers({
+      cityCode: params.cityCode,
+      vehicleClass: params.vehicleClass,
+      lat: params.pickupLat,
+      lng: params.pickupLng,
+      radiusMeters: 6000,
+    });
+
+    if (nearbyCouriers.length > 0) {
+      const { data: riders } = await supabaseAdmin
+        .from('rider_profiles')
+        .select('user_id')
+        .in(
+          'id',
+          nearbyCouriers.map((c) => c.riderProfileId)
+        );
+
+      const io = getIO();
+      for (const r of riders ?? []) {
+        io.to(`user:${r.user_id}`).emit('delivery:new_request', {
+          deliveryId: delivery.id,
+          trackingCode: delivery.tracking_code,
+          deliveryMode: params.deliveryMode,
+          packageCategory: params.packageCategory,
+          pickupAddress: delivery.pickup_address,
+          dropoffAddress: delivery.dropoff_address,
+          distanceKm: Number(delivery.distance_km),
+          senderOfferFee: Number(delivery.sender_offer_fee),
+          fairbandFloor: Number(delivery.fairband_floor),
+          fairbandCeiling: Number(delivery.fairband_ceiling),
+          isPod: delivery.is_pod,
+        });
+      }
+    }
+
+    return delivery;
+  }
+
+  /**
+   * Submits a 15-second binding counter-offer from an approved courier.
+   */
+  async submitRiderBid(params: {
+    deliveryId: string;
+    riderProfileId: string;
+    riderUserId: string;
+    offeredFee: number;
+    etaMinutes: number;
+  }) {
+    const { data: delivery, error } = await supabaseAdmin
+      .from('deliveries')
+      .select('*')
+      .eq('id', params.deliveryId)
+      .single();
+
+    if (error || !delivery) {
+      throw new AppError('Delivery not found', 404, 'DELIVERY_NOT_FOUND');
+    }
+
+    if (delivery.status !== 'FAIRBAND_OPEN') {
+      throw new AppError('Bidding is closed for this delivery', 409, 'BIDDING_CLOSED');
+    }
+
+    if (
+      params.offeredFee < Number(delivery.fairband_floor) ||
+      params.offeredFee > Number(delivery.fairband_ceiling)
+    ) {
+      throw new AppError(
+        `Counter-offer must stay within ₦${delivery.fairband_floor} – ₦${delivery.fairband_ceiling}`,
+        400,
+        'BID_OUTSIDE_FAIRBAND'
+      );
+    }
+
+    await batchingService.assertRiderCapacity(
+      params.riderProfileId,
+      delivery.delivery_mode as DeliveryMode
+    );
+
+    const expiresAt = new Date(Date.now() + 15_000).toISOString();
+
+    const { data: bid, error: bidError } = await supabaseAdmin
+      .from('delivery_bids')
+      .upsert(
+        {
+          delivery_id: params.deliveryId,
+          rider_id: params.riderProfileId,
+          offered_fee: params.offeredFee,
+          eta_minutes: params.etaMinutes,
+          status: 'PENDING',
+          expires_at: expiresAt,
+        },
+        { onConflict: 'delivery_id,rider_id' }
+      )
+      .select('*')
+      .single();
+
+    if (bidError || !bid) {
+      throw new AppError('Failed to submit counter-offer', 500, 'BID_SUBMIT_FAILED');
+    }
+
+    const { data: riderSummary } = await supabaseAdmin
+      .from('rider_profiles')
+      .select('rating, users!inner(full_name)')
+      .eq('id', params.riderProfileId)
+      .single();
+
+    const riderUser = riderSummary?.users as unknown as { full_name?: string } | undefined;
+
+    getIO().to(`user:${delivery.sender_id}`).emit('delivery:bid:received', {
+      bidId: bid.id,
+      deliveryId: delivery.id,
+      riderId: params.riderProfileId,
+      riderName: riderUser?.full_name ?? 'Rydenaija Courier',
+      riderRating: Number(riderSummary?.rating ?? 5.0),
+      offeredFee: Number(bid.offered_fee),
+      etaMinutes: bid.eta_minutes,
+      expiresAt,
+    });
+
+    return bid;
+  }
+
+  /**
+   * Atomically accepts a courier bid under a Redis Redlock distributed lock.
+   */
+  async acceptBid(params: { deliveryId: string; bidId: string; senderId: string }) {
+    const lock = await redlock.acquire([`delivery:lock:${params.deliveryId}`], 10_000);
+
+    try {
+      const { data: delivery } = await supabaseAdmin
+        .from('deliveries')
+        .select('*')
+        .eq('id', params.deliveryId)
+        .single();
+
+      if (!delivery || delivery.sender_id !== params.senderId) {
+        throw new AppError('Delivery not found or unauthorized', 404, 'DELIVERY_NOT_FOUND');
+      }
+
+      if (delivery.status !== 'FAIRBAND_OPEN') {
+        throw new AppError('Delivery has already been assigned or cancelled', 409, 'ALREADY_ASSIGNED');
+      }
+
+      const { data: bid } = await supabaseAdmin
+        .from('delivery_bids')
+        .select('*')
+        .eq('id', params.bidId)
+        .eq('delivery_id', params.deliveryId)
+        .single();
+
+      if (!bid || bid.status !== 'PENDING') {
+        throw new AppError('Bid is no longer available', 409, 'BID_UNAVAILABLE');
+      }
+
+      if (new Date(bid.expires_at).getTime() < Date.now()) {
+        await supabaseAdmin.from('delivery_bids').update({ status: 'EXPIRED' }).eq('id', bid.id);
+        throw new AppError('This 15-second counter-offer has expired', 410, 'BID_EXPIRED');
+      }
+
+      const { data: vehicle } = await supabaseAdmin
+        .from('fleet_vehicles')
+        .select('id')
+        .eq('rider_id', bid.rider_id)
+        .eq('is_active', true)
+        .limit(1)
+        .single();
+
+      if (!vehicle) {
+        throw new AppError('Rider has no active verified vehicle', 409, 'NO_ACTIVE_VEHICLE');
+      }
+
+      const now = new Date().toISOString();
+
+      await supabaseAdmin
+        .from('delivery_bids')
+        .update({ status: 'ACCEPTED' })
+        .eq('id', bid.id);
+
+      await supabaseAdmin
+        .from('delivery_bids')
+        .update({ status: 'REJECTED' })
+        .eq('delivery_id', params.deliveryId)
+        .neq('id', bid.id);
+
+      const { data: updatedDelivery, error: updateError } = await supabaseAdmin
+        .from('deliveries')
+        .update({
+          status: 'ASSIGNED',
+          rider_id: bid.rider_id,
+          vehicle_id: vehicle.id,
+          agreed_delivery_fee: bid.offered_fee,
+          assigned_at: now,
+        })
+        .eq('id', params.deliveryId)
+        .select('*')
+        .single();
+
+      if (updateError || !updatedDelivery) {
+        throw new AppError('Failed to lock delivery assignment', 500, 'ASSIGNMENT_FAILED');
+      }
+
+      const { data: riderProfile } = await supabaseAdmin
+        .from('rider_profiles')
+        .select('user_id')
+        .eq('id', bid.rider_id)
+        .single();
+
+      const io = getIO();
+      if (riderProfile) {
+        io.to(`user:${riderProfile.user_id}`).emit('delivery:assigned', {
+          deliveryId: updatedDelivery.id,
+          riderId: bid.rider_id,
+          agreedDeliveryFee: Number(bid.offered_fee),
+        });
+      }
+
+      io.to(`user:${delivery.sender_id}`).emit('delivery:assigned', {
+        deliveryId: updatedDelivery.id,
+        riderId: bid.rider_id,
+        agreedDeliveryFee: Number(bid.offered_fee),
+        pickupPin: updatedDelivery.pickup_pin,
+      });
+
+      return updatedDelivery;
+    } finally {
+      await lock.release().catch(() => undefined);
+    }
+  }
+}
+
+export const biddingService = new BiddingService();

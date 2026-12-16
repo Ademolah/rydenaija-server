@@ -1,0 +1,76 @@
+import type { AuthenticatedUser } from '../types/express.js';
+
+export interface CourierLocationPayload {
+  cityCode: 'LOS' | 'ABV' | 'PHC';
+  lat: number;
+  lng: number;
+  heading?: number;
+  speedKmh?: number;
+  vehicleClass: 'BIKE' | 'MINI_VAN' | 'TRUCK';
+  activeDeliveryId?: string;
+}
+
+export interface ClientToServerEvents {
+  'courier:location:update': (payload: CourierLocationPayload) => void;
+  'courier:status:toggle': (payload: { isOnline: boolean; cityCode: 'LOS' | 'ABV' | 'PHC' }) => void;
+  'delivery:room:join': (deliveryId: string, ack?: (ok: boolean) => void) => void;
+  'delivery:room:leave': (deliveryId: string) => void;
+}
+
+export interface ServerToClientEvents {
+  'delivery:new_request': (payload: {
+    deliveryId: string;
+    trackingCode: string;
+    deliveryMode: 'EXPRESS' | 'SMART_BATCH';
+    packageCategory: string;
+    pickupAddress: string;
+    dropoffAddress: string;
+    distanceKm: number;
+    senderOfferFee: number;
+    fairbandFloor: number;
+    fairbandCeiling: number;
+    isPod: boolean;
+  }) => void;
+  'delivery:bid:received': (payload: {
+    bidId: string;
+    deliveryId: string;
+    riderId: string;
+    riderName: string;
+    riderRating: number;
+    offeredFee: number;
+    etaMinutes: number;
+    expiresAt: string;
+  }) => void;
+  'delivery:assigned': (payload: {
+    deliveryId: string;
+    riderId: string;
+    agreedDeliveryFee: number;
+    pickupPin?: string;
+  }) => void;
+  'delivery:status_changed': (payload: {
+    deliveryId: string;
+    status: string;
+    updatedAt: string;
+  }) => void;
+  'delivery:courier_telemetry': (payload: {
+    deliveryId: string;
+    lat: number;
+    lng: number;
+    heading?: number;
+    timestamp: string;
+  }) => void;
+  'pod:escrow:settled': (payload: {
+    deliveryId: string;
+    totalPaid: number;
+    dropoffPin: string;
+  }) => void;
+  'socket:error': (payload: { code: string; message: string }) => void;
+}
+
+export interface InterServerEvents {
+  ping: () => void;
+}
+
+export interface SocketData {
+  user: AuthenticatedUser;
+}

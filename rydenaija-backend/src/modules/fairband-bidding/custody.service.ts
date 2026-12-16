@@ -1,0 +1,143 @@
+import { supabaseAdmin } from '../../config/supabase.js';
+import { AppError } from '../../utils/AppError.js';
+import { getIO } from '../../sockets/index.js';
+
+export class CustodyService {
+  /**
+   * Verifies the Sender's 4-digit Pickup PIN + Pickup Photo Proof to start transit.
+   */
+  async confirmPickup(params: {
+    deliveryId: string;
+    riderProfileId: string;
+    pickupPin: string;
+    pickupPhotoUrl: string;
+  }) {
+    const { data: delivery, error } = await supabaseAdmin
+      .from('deliveries')
+      .select('*')
+      .eq('id', params.deliveryId)
+      .single();
+
+    if (error || !delivery) {
+      throw new AppError('Delivery not found', 404, 'DELIVERY_NOT_FOUND');
+    }
+
+    if (delivery.rider_id !== params.riderProfileId) {
+      throw new AppError('You are not assigned to this delivery', 403, 'FORBIDDEN_DELIVERY');
+    }
+
+    if (!['ASSIGNED', 'RIDER_AT_PICKUP'].includes(delivery.status)) {
+      throw new AppError(`Cannot confirm pickup from status ${delivery.status}`, 409, 'INVALID_STATE');
+    }
+
+    if (delivery.pickup_pin !== params.pickupPin.trim()) {
+      throw new AppError('Invalid 4-digit Pickup PIN from sender', 400, 'INVALID_PICKUP_PIN');
+    }
+
+    const now = new Date().toISOString();
+
+    const { data: updated, error: updateErr } = await supabaseAdmin
+      .from('deliveries')
+      .update({
+        status: 'IN_TRANSIT',
+        pickup_photo_url: params.pickupPhotoUrl,
+        picked_up_at: now,
+      })
+      .eq('id', params.deliveryId)
+      .select('*')
+      .single();
+
+    if (updateErr || !updated) {
+      throw new AppError('Failed to transition delivery to IN_TRANSIT', 500, 'PICKUP_UPDATE_FAILED');
+    }
+
+    getIO().to(`delivery:${delivery.id}`).emit('delivery:status_changed', {
+      deliveryId: delivery.id,
+      status: 'IN_TRANSIT',
+      updatedAt: now,
+    });
+
+    return updated;
+  }
+
+  /**
+   * Verifies PoD escrow settlement (if applicable), Recipient's 4-digit Drop-Off PIN,
+   * and Drop-Off Photo Proof, then atomically settles rider earnings (with ₦3,500 daily cap).
+   */
+  async confirmDropoff(params: {
+    deliveryId: string;
+    riderProfileId: string;
+    dropoffPin: string;
+    dropoffPhotoUrl: string;
+  }) {
+    const { data: delivery, error } = await supabaseAdmin
+      .from('deliveries')
+      .select('*')
+      .eq('id', params.deliveryId)
+      .single();
+
+    if (error || !delivery) {
+      throw new AppError('Delivery not found', 404, 'DELIVERY_NOT_FOUND');
+    }
+
+    if (delivery.rider_id !== params.riderProfileId) {
+      throw new AppError('You are not assigned to this delivery', 403, 'FORBIDDEN_DELIVERY');
+    }
+
+    if (!['PICKED_UP', 'IN_TRANSIT', 'RIDER_AT_DROPOFF'].includes(delivery.status)) {
+      throw new AppError(`Cannot complete drop-off from status ${delivery.status}`, 409, 'INVALID_STATE');
+    }
+
+    if (delivery.is_pod && !delivery.pod_settled) {
+      throw new AppError(
+        'Pay-on-Delivery (PoD) doorstep virtual account transfer has not settled yet.',
+        402,
+        'POD_UNSETTLED'
+      );
+    }
+
+    if (delivery.dropoff_pin !== params.dropoffPin.trim()) {
+      throw new AppError('Invalid 4-digit Drop-Off PIN from recipient', 400, 'INVALID_DROPOFF_PIN');
+    }
+
+    const now = new Date().toISOString();
+
+    const { data: completed, error: completeErr } = await supabaseAdmin
+      .from('deliveries')
+      .update({
+        status: 'DELIVERED',
+        dropoff_photo_url: params.dropoffPhotoUrl,
+        delivered_at: now,
+      })
+      .eq('id', params.deliveryId)
+      .select('*')
+      .single();
+
+    if (completeErr || !completed) {
+      throw new AppError('Failed to mark delivery as DELIVERED', 500, 'DROPOFF_UPDATE_FAILED');
+    }
+
+    // Atomically settle rider wallet in PostgreSQL (8-10% commission + ₦3,500 daily cap)
+    const { data: settlement, error: settleErr } = await supabaseAdmin.rpc(
+      'settle_delivery_earnings',
+      {
+        p_delivery_id: delivery.id,
+        p_idempotency_ref: `SETTLE:${delivery.id}`,
+      }
+    );
+
+    if (settleErr) {
+      throw new AppError('Delivery marked delivered, but wallet settlement failed', 500, 'SETTLEMENT_ERROR', settleErr);
+    }
+
+    getIO().to(`delivery:${delivery.id}`).emit('delivery:status_changed', {
+      deliveryId: delivery.id,
+      status: 'DELIVERED',
+      updatedAt: now,
+    });
+
+    return { delivery: completed, settlement };
+  }
+}
+
+export const custodyService = new CustodyService();

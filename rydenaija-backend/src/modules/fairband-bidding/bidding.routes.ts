@@ -1,0 +1,200 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { requireAuth } from '../../middlewares/auth.middleware.js';
+import { requireApprovedRider, requireRole } from '../../middlewares/role.middleware.js';
+import { validateRequest } from '../../middlewares/validate.middleware.js';
+import { financialActionLimiter } from '../../middlewares/rateLimiter.middleware.js';
+import { requireIdempotency } from '../../middlewares/idempotency.middleware.js';
+import { fairBandEngine } from './fairband.engine.js';
+import { biddingService } from './bidding.service.js';
+import { custodyService } from './custody.service.js';
+import { AppError } from '../../utils/AppError.js';
+
+const router = Router();
+
+const quoteSchema = z.object({
+  body: z.object({
+    cityCode: z.enum(['LOS', 'ABV', 'PHC']).default('LOS'),
+    vehicleClass: z.enum(['BIKE', 'MINI_VAN', 'TRUCK']).default('BIKE'),
+    packageCategory: z
+      .enum(['STANDARD_PARCEL', 'FRAGILE_CAKE_ELECTRONICS', 'COLD_CHAIN_FOOD'])
+      .default('STANDARD_PARCEL'),
+    deliveryMode: z.enum(['EXPRESS', 'SMART_BATCH']).default('EXPRESS'),
+    distanceKm: z.number().positive().max(250),
+  }),
+});
+
+router.post('/quote', requireAuth, validateRequest(quoteSchema), async (req, res, next) => {
+  try {
+    const quote = await fairBandEngine.calculateCorridor(req.body);
+    res.json({ status: 'success', data: quote });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const createDeliverySchema = z.object({
+  body: z.object({
+    cityCode: z.enum(['LOS', 'ABV', 'PHC']).default('LOS'),
+    vehicleClass: z.enum(['BIKE', 'MINI_VAN', 'TRUCK']).default('BIKE'),
+    packageCategory: z
+      .enum(['STANDARD_PARCEL', 'FRAGILE_CAKE_ELECTRONICS', 'COLD_CHAIN_FOOD'])
+      .default('STANDARD_PARCEL'),
+    deliveryMode: z.enum(['EXPRESS', 'SMART_BATCH']).default('EXPRESS'),
+    packageDescription: z.string().max(500).optional(),
+    distanceKm: z.number().positive().max(250),
+    senderOfferFee: z.number().positive(),
+    paymentMethod: z.enum(['WALLET', 'CARD', 'BANK_TRANSFER', 'POD_ESCROW']),
+    isPod: z.boolean().default(false),
+    podItemAmount: z.number().min(0).optional(),
+    pickupLat: z.number().min(-90).max(90),
+    pickupLng: z.number().min(-180).max(180),
+    dropoffLat: z.number().min(-90).max(90),
+    dropoffLng: z.number().min(-180).max(180),
+    pickupAddress: z.string().min(5),
+    dropoffAddress: z.string().min(5),
+    recipientName: z.string().min(2),
+    recipientPhone: z.string().min(10).max(20),
+  }),
+});
+
+router.post(
+  '/deliveries',
+  requireAuth,
+  requireRole('SENDER', 'MERCHANT'),
+  requireIdempotency,
+  validateRequest(createDeliverySchema),
+  async (req, res, next) => {
+    try {
+      if (req.body.isPod && (req.user?.kyc_tier ?? 1) < 2) {
+        throw new AppError(
+          'Tier 2 KYC (11-digit NIN verification) is required to create Pay-on-Delivery orders.',
+          403,
+          'KYC_TIER_2_REQUIRED'
+        );
+      }
+
+      const delivery = await biddingService.createDeliveryOrder({
+        senderId: req.user!.id,
+        ...req.body,
+      });
+
+      res.status(201).json({ status: 'success', data: delivery });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+const bidSchema = z.object({
+  params: z.object({ deliveryId: z.string().uuid() }),
+  body: z.object({
+    offeredFee: z.number().positive(),
+    etaMinutes: z.number().int().min(1).max(180),
+  }),
+});
+
+router.post(
+  '/deliveries/:deliveryId/bids',
+  requireAuth,
+  requireApprovedRider,
+  financialActionLimiter,
+  validateRequest(bidSchema),
+  async (req, res, next) => {
+    try {
+      const bid = await biddingService.submitRiderBid({
+        deliveryId: req.params.deliveryId as string,
+        riderProfileId: req.user!.rider_profile_id!,
+        riderUserId: req.user!.id,
+        offeredFee: req.body.offeredFee,
+        etaMinutes: req.body.etaMinutes,
+        });
+
+
+      res.status(201).json({ status: 'success', data: bid });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/deliveries/:deliveryId/bids/:bidId/accept',
+  requireAuth,
+  requireRole('SENDER', 'MERCHANT'),
+  requireIdempotency,
+  async (req, res, next) => {
+    try {
+      const delivery = await biddingService.acceptBid({
+        deliveryId: req.params.deliveryId as string,
+        bidId: req.params.bidId as string,
+        senderId: req.user!.id,
+      });
+
+      res.json({ status: 'success', data: delivery });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+const pickupSchema = z.object({
+  params: z.object({ deliveryId: z.string().uuid() }),
+  body: z.object({
+    pickupPin: z.string().length(4),
+    pickupPhotoUrl: z.string().url(),
+  }),
+});
+
+router.post(
+  '/deliveries/:deliveryId/pickup',
+  requireAuth,
+  requireApprovedRider,
+  validateRequest(pickupSchema),
+  async (req, res, next) => {
+    try {
+      const updated = await custodyService.confirmPickup({
+        deliveryId: req.params.deliveryId as string,
+        riderProfileId: req.user!.rider_profile_id!,
+        pickupPin: req.body.pickupPin,
+        pickupPhotoUrl: req.body.pickupPhotoUrl,
+      });
+
+      res.json({ status: 'success', data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+const dropoffSchema = z.object({
+  params: z.object({ deliveryId: z.string().uuid() }),
+  body: z.object({
+    dropoffPin: z.string().length(4),
+    dropoffPhotoUrl: z.string().url(),
+  }),
+});
+
+router.post(
+  '/deliveries/:deliveryId/dropoff',
+  requireAuth,
+  requireApprovedRider,
+  requireIdempotency,
+  validateRequest(dropoffSchema),
+  async (req, res, next) => {
+    try {
+      const result = await custodyService.confirmDropoff({
+        deliveryId: req.params.deliveryId as string,
+        riderProfileId: req.user!.rider_profile_id!,
+        dropoffPin: req.body.dropoffPin,
+        dropoffPhotoUrl: req.body.dropoffPhotoUrl,
+      });
+
+      res.json({ status: 'success', data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+export default router;
