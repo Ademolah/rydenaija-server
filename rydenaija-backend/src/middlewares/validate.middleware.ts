@@ -11,9 +11,18 @@ export const validateRequest = (schema: AnyZodObject) => {
         params: req.params,
       });
 
-      req.body = parsed.body ?? req.body;
-      req.query = parsed.query ?? req.query;
-      req.params = parsed.params ?? req.params;
+      if (parsed.body !== undefined) {
+        req.body = parsed.body;
+      }
+
+      if (parsed.query && typeof parsed.query === 'object') {
+        Object.assign(req.query, parsed.query);
+      }
+
+      if (parsed.params && typeof parsed.params === 'object') {
+        Object.assign(req.params, parsed.params);
+      }
+
       next();
     } catch (error) {
       if (error instanceof ZodError) {
