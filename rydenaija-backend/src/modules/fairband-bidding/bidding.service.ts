@@ -17,8 +17,6 @@ import { batchingService } from '../geo-dispatch/batching.service.js';
 import { geoService } from '../geo-dispatch/geo.service.js';
 import { getIO } from '../../sockets/index.js';
 
-
-
 export class BiddingService {
   async createDeliveryOrder(params: {
     senderId: string;
