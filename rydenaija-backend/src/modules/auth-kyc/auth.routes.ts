@@ -9,6 +9,7 @@ import {
   submitRiderOnboarding,
   upgradeTier2,
 } from './auth.controller.js';
+import { supabaseAdmin } from '../../config/supabase.js';
 
 const router = Router();
 
@@ -68,6 +69,30 @@ router.post(
   authStrictLimiter,
   validateRequest(riderOnboardingSchema),
   submitRiderOnboarding
+);
+
+const pushTokenSchema = z.object({
+  body: z.object({
+    expoPushToken: z.string().min(10).max(255),
+  }),
+});
+
+router.post(
+  '/push-token',
+  requireAuth,
+  validateRequest(pushTokenSchema),
+  async (req, res, next) => {
+    try {
+      await supabaseAdmin
+        .from('users')
+        .update({ expo_push_token: req.body.expoPushToken })
+        .eq('id', req.user!.id);
+
+      res.json({ status: 'success' });
+    } catch (err) {
+      next(err);
+    }
+  }
 );
 
 export default router;

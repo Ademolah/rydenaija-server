@@ -1,6 +1,7 @@
 import { supabaseAdmin } from '../../config/supabase.js';
 import { redlock } from '../../config/redis.js';
 import { AppError } from '../../utils/AppError.js';
+import { sendPushNotification } from '../../utils/push.js';
 import {
   generateFourDigitPin,
   generateLiveTrackingToken,
@@ -97,7 +98,7 @@ export class BiddingService {
       throw new AppError('Failed to create delivery order', 500, 'DELIVERY_CREATE_FAILED', error);
     }
 
-    // Broadcast to nearby online riders via Socket.io
+    // Broadcast to nearby online riders via Socket.io + Push Notification
     const nearbyCouriers = await geoService.findNearbyActiveCouriers({
       cityCode: params.cityCode,
       vehicleClass: params.vehicleClass,
@@ -129,6 +130,13 @@ export class BiddingService {
           fairbandFloor: Number(delivery.fairband_floor),
           fairbandCeiling: Number(delivery.fairband_ceiling),
           isPod: delivery.is_pod,
+        });
+
+        void sendPushNotification({
+          userId: r.user_id,
+          title: 'New delivery request nearby',
+          body: `${delivery.pickup_address} → ${delivery.dropoff_address} · ₦${Number(delivery.sender_offer_fee).toLocaleString('en-NG')}`,
+          data: { deliveryId: delivery.id, type: 'NEW_REQUEST' },
         });
       }
     }
@@ -215,6 +223,13 @@ export class BiddingService {
       offeredFee: Number(bid.offered_fee),
       etaMinutes: bid.eta_minutes,
       expiresAt,
+    });
+
+    void sendPushNotification({
+      userId: delivery.sender_id,
+      title: 'Rider offer received',
+      body: `${riderUser?.full_name ?? 'A rider'} offered ₦${Number(bid.offered_fee).toLocaleString('en-NG')} (${bid.eta_minutes} min away)`,
+      data: { deliveryId: delivery.id, type: 'BID_RECEIVED' },
     });
 
     return bid;
@@ -311,6 +326,13 @@ export class BiddingService {
           deliveryId: updatedDelivery.id,
           riderId: bid.rider_id,
           agreedDeliveryFee: Number(bid.offered_fee),
+        });
+
+        void sendPushNotification({
+          userId: riderProfile.user_id,
+          title: 'Offer accepted',
+          body: 'Head to the pickup address to begin the delivery.',
+          data: { deliveryId: updatedDelivery.id, type: 'DELIVERY_ASSIGNED' },
         });
       }
 
