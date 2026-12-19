@@ -40,6 +40,9 @@ export interface ServerToClientEvents {
     offeredFee: number;
     etaMinutes: number;
     expiresAt: string;
+    ttlMs?: number;
+    serverTime?: string;
+    senderOfferFee?: number;
   }) => void;
   'delivery:assigned': (payload: {
     deliveryId: string;

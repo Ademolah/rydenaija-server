@@ -18,6 +18,8 @@ import { batchingService } from '../geo-dispatch/batching.service.js';
 import { geoService } from '../geo-dispatch/geo.service.js';
 import { getIO } from '../../sockets/index.js';
 
+const BID_TTL_MS = 15_000; // Change to 45_000 or 60_000 if 15s feels too short
+
 export class BiddingService {
   async createDeliveryOrder(params: {
     senderId: string;
@@ -184,7 +186,9 @@ export class BiddingService {
       delivery.delivery_mode as DeliveryMode
     );
 
-    const expiresAt = new Date(Date.now() + 15_000).toISOString();
+    const nowMs = Date.now();
+    const serverTime = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + BID_TTL_MS).toISOString();
 
     const { data: bid, error: bidError } = await supabaseAdmin
       .from('delivery_bids')
@@ -223,6 +227,9 @@ export class BiddingService {
       offeredFee: Number(bid.offered_fee),
       etaMinutes: bid.eta_minutes,
       expiresAt,
+      ttlMs: BID_TTL_MS,
+      serverTime,
+      senderOfferFee: Number(delivery.sender_offer_fee),
     });
 
     void sendPushNotification({
@@ -269,7 +276,11 @@ export class BiddingService {
 
       if (new Date(bid.expires_at).getTime() < Date.now()) {
         await supabaseAdmin.from('delivery_bids').update({ status: 'EXPIRED' }).eq('id', bid.id);
-        throw new AppError('This 15-second counter-offer has expired', 410, 'BID_EXPIRED');
+        throw new AppError(
+          `This ${Math.round(BID_TTL_MS / 1000)}-second counter-offer has expired`,
+          410,
+          'BID_EXPIRED'
+        );
       }
 
       const { data: vehicle } = await supabaseAdmin
