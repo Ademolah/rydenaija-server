@@ -35,7 +35,7 @@ export class SosService {
 
     getIO().to(`delivery:${delivery.id}`).emit('socket:error', {
       code: 'SOS_ALERT_ACTIVE',
-      message: 'Emergency SOS triggered. Rydenaija Safety Response Team has been alerted.',
+      message: 'Emergency SOS triggered. Senddly Safety Response Team has been alerted.',
     });
 
     return alertPayload;

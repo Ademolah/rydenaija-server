@@ -43,7 +43,7 @@ export const createApp = () => {
   app.get('/health', (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
-      service: 'rydenaija-backend',
+      service: 'senddly-backend',
       timestamp: new Date().toISOString(),
     });
   });

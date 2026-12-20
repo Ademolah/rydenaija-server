@@ -23,6 +23,8 @@ export const bootstrapProfile = async (
     const profile = await authService.bootstrapUserProfile({
       authUserId: data.user.id,
       phoneNumber: req.body.phoneNumber,
+      firstName: req.body.firstName,
+      lastName: req.body.lastName,
       fullName: req.body.fullName,
       email: req.body.email ?? data.user.email,
       role: req.body.role,
@@ -62,7 +64,6 @@ export const upgradeTier2 = async (
   try {
     const updated = await authService.upgradeMerchantToTier2({
       userId: req.user!.id,
-      fullName: req.user!.full_name,
       nin: req.body.nin,
       isBusiness: req.body.isBusiness,
     });
@@ -81,7 +82,6 @@ export const submitRiderOnboarding = async (
   try {
     const result = await authService.submitRiderKyc({
       userId: req.user!.id,
-      fullName: req.user!.full_name,
       ...req.body,
     });
 

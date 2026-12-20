@@ -12,7 +12,7 @@ const io = initSocketServer(httpServer);
 httpServer.listen(env.PORT, '0.0.0.0', () => {
   logger.info(
     { port: env.PORT, env: env.NODE_ENV },
-    `🚀 Rydenaija Courier & Dispatch API running on port ${env.PORT}`
+    `🚀 Senddly Courier & Dispatch API running on port ${env.PORT}`
   );
 });
 

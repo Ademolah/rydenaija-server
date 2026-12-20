@@ -5,17 +5,43 @@ import { AppError } from '../../utils/AppError.js';
 
 export interface IdentityVerificationResult {
   verified: boolean;
+  firstNameMatch: boolean;
+  lastNameMatch: boolean;
   fullNameMatch: boolean;
   providerReference: string;
 }
 
+function normalizeName(raw: string | undefined | null): string {
+  if (!raw) return '';
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
 export class KycProvider {
   /**
-   * Verifies a Nigerian NIN / vNIN via Dojah API.
+   * Verifies a Nigerian NIN via Dojah API and strictly matches first + last name.
    */
-  async verifyNin(nin: string, expectedFullName: string): Promise<IdentityVerificationResult> {
-    if (!/^\d{11}$/.test(nin.trim())) {
+  async verifyNin(
+    nin: string,
+    expected: { firstName: string; lastName: string }
+  ): Promise<IdentityVerificationResult> {
+    const cleanNin = nin.trim();
+    if (!/^\d{11}$/.test(cleanNin)) {
       throw new AppError('NIN must be an 11-digit numeric string', 400, 'INVALID_NIN_FORMAT');
+    }
+
+    const expectedFirst = normalizeName(expected.firstName);
+    const expectedLast = normalizeName(expected.lastName);
+    if (expectedFirst.length < 2 || expectedLast.length < 2) {
+      throw new AppError(
+        'Your profile must include both a valid first name and last name before NIN verification.',
+        400,
+        'PROFILE_NAME_INCOMPLETE'
+      );
     }
 
     if (!env.DOJAH_APP_ID || !env.DOJAH_SECRET_KEY) {
@@ -25,6 +51,8 @@ export class KycProvider {
       logger.warn('DOJAH credentials not set — using non-production sandbox NIN verification');
       return {
         verified: true,
+        firstNameMatch: true,
+        lastNameMatch: true,
         fullNameMatch: true,
         providerReference: `SANDBOX-NIN-${Date.now()}`,
       };
@@ -32,7 +60,7 @@ export class KycProvider {
 
     try {
       const response = await axios.get('https://api.dojah.io/api/v1/kyc/nin', {
-        params: { nin: nin.trim() },
+        params: { nin: cleanNin },
         headers: {
           AppId: env.DOJAH_APP_ID,
           Authorization: env.DOJAH_SECRET_KEY,
@@ -40,23 +68,62 @@ export class KycProvider {
         timeout: 10_000,
       });
 
-      const entity = response.data?.entity;
-      if (!entity?.first_name) {
-        return { verified: false, fullNameMatch: false, providerReference: '' };
+      const entity = response.data?.entity as
+        | { first_name?: string; middle_name?: string; last_name?: string }
+        | undefined;
+
+      if (!entity?.first_name || !entity?.last_name) {
+        return {
+          verified: false,
+          firstNameMatch: false,
+          lastNameMatch: false,
+          fullNameMatch: false,
+          providerReference: '',
+        };
       }
 
-      const apiName = `${entity.first_name} ${entity.last_name}`.toLowerCase();
-      const normalizedExpected = expectedFullName.toLowerCase();
-      const firstToken = normalizedExpected.split(/\s+/)[0] ?? '';
+      const nimcFirst = normalizeName(entity.first_name);
+      const nimcMiddle = normalizeName(entity.middle_name);
+      const nimcLast = normalizeName(entity.last_name);
+
+      // Exact match on first name (also permits "first middle" in the first-name box)
+      const firstNameMatch =
+        expectedFirst === nimcFirst ||
+        (nimcMiddle.length > 0 && expectedFirst === `${nimcFirst} ${nimcMiddle}`);
+
+      // Strict exact match on surname (after stripping hyphens, accents, and extra spaces)
+      const lastNameMatch = expectedLast === nimcLast;
 
       return {
         verified: true,
-        fullNameMatch: firstToken.length > 1 && apiName.includes(firstToken),
+        firstNameMatch,
+        lastNameMatch,
+        fullNameMatch: firstNameMatch && lastNameMatch,
         providerReference: response.data?.reference_id ?? `DOJAH-${Date.now()}`,
       };
     } catch (err) {
-      logger.error({ err }, 'Dojah NIN verification API failure');
-      throw new AppError('Unable to verify NIN with NIMC gateway at this moment', 502, 'KYC_GATEWAY_ERROR');
+      if (axios.isAxiosError(err) && err.response?.status === 404) {
+        return {
+          verified: false,
+          firstNameMatch: false,
+          lastNameMatch: false,
+          fullNameMatch: false,
+          providerReference: '',
+        };
+      }
+
+      logger.error(
+        {
+          status: axios.isAxiosError(err) ? err.response?.status : undefined,
+          err: err instanceof Error ? err.message : err,
+        },
+        'Dojah NIN verification API failure'
+      );
+      throw new AppError(
+        'Unable to verify NIN with NIMC gateway at this moment',
+        502,
+        'KYC_GATEWAY_ERROR'
+      );
     }
   }
 
@@ -74,6 +141,8 @@ export class KycProvider {
       }
       return {
         verified: true,
+        firstNameMatch: true,
+        lastNameMatch: true,
         fullNameMatch: true,
         providerReference: `SANDBOX-FRSC-${Date.now()}`,
       };
@@ -92,6 +161,8 @@ export class KycProvider {
       const valid = Boolean(response.data?.entity?.license_no);
       return {
         verified: valid,
+        firstNameMatch: valid,
+        lastNameMatch: valid,
         fullNameMatch: valid,
         providerReference: response.data?.reference_id ?? `DOJAH-FRSC-${Date.now()}`,
       };
@@ -116,6 +187,8 @@ export class KycProvider {
       }
       return {
         verified: true,
+        firstNameMatch: true,
+        lastNameMatch: true,
         fullNameMatch: true,
         providerReference: `SANDBOX-CAC-${Date.now()}`,
       };
@@ -134,6 +207,8 @@ export class KycProvider {
       const valid = Boolean(response.data?.entity?.company_name);
       return {
         verified: valid,
+        firstNameMatch: valid,
+        lastNameMatch: valid,
         fullNameMatch: valid,
         providerReference: response.data?.reference_id ?? `DOJAH-CAC-${Date.now()}`,
       };

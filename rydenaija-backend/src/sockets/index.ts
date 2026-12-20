@@ -56,7 +56,7 @@ export const initSocketServer = (httpServer: HttpServer): TypedSocketServer => {
 
       const { data: profile } = await supabaseAdmin
         .from('users')
-        .select('id, phone_number, email, full_name, role, kyc_tier, is_active')
+        .select('id, phone_number, email,first_name, last_name, full_name, role, kyc_tier, is_active')
         .eq('id', authData.user.id)
         .single();
 
@@ -82,6 +82,8 @@ export const initSocketServer = (httpServer: HttpServer): TypedSocketServer => {
         id: profile.id,
         phone_number: profile.phone_number,
         email: profile.email,
+        first_name: profile.first_name,
+        last_name: profile.last_name,
         full_name: profile.full_name,
         role: profile.role as UserRole,
         kyc_tier: profile.kyc_tier === 2 ? 2 : 1,

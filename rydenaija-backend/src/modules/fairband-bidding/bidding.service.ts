@@ -222,7 +222,7 @@ export class BiddingService {
       bidId: bid.id,
       deliveryId: delivery.id,
       riderId: params.riderProfileId,
-      riderName: riderUser?.full_name ?? 'Rydenaija Courier',
+      riderName: riderUser?.full_name ?? 'Senddly Courier',
       riderRating: Number(riderSummary?.rating ?? 5.0),
       offeredFee: Number(bid.offered_fee),
       etaMinutes: bid.eta_minutes,

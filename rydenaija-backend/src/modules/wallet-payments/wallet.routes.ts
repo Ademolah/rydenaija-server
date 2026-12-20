@@ -44,7 +44,7 @@ router.get('/summary', requireAuth, async (req, res, next) => {
 router.post('/dva/provision', requireAuth, financialActionLimiter, async (req, res, next) => {
   try {
     const parts = req.user!.full_name.trim().split(/\s+/);
-    const firstName = parts[0] ?? 'Rydenaija';
+    const firstName = parts[0] ?? 'Senddly';
     const lastName = parts.slice(1).join(' ') || 'Partner';
 
     const dva = await paystackService.createDedicatedVirtualAccount({

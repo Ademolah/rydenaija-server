@@ -1,7 +1,9 @@
 import type { Request, Response, NextFunction } from 'express';
 import { supabaseAdmin } from '../config/supabase.js';
 import { AppError } from '../utils/AppError.js';
-import type { UserRole } from '../types/express.js';
+import type { UserRole, VehicleClass } from '../types/express.js';
+
+const VALID_VEHICLE_CLASSES = new Set<string>(['BIKE', 'MINI_VAN', 'TRUCK']);
 
 export const requireAuth = async (
   req: Request,
@@ -26,7 +28,7 @@ export const requireAuth = async (
 
     const { data: profile, error: profileError } = await supabaseAdmin
       .from('users')
-      .select('id, phone_number, email, full_name, role, kyc_tier, is_active')
+      .select('id, phone_number, email, first_name, last_name, full_name, role, kyc_tier, is_active')
       .eq('id', authData.user.id)
       .single();
 
@@ -35,11 +37,15 @@ export const requireAuth = async (
     }
 
     if (!profile.is_active) {
-      throw new AppError('Account is suspended. Contact Rydenaija Support.', 403, 'ACCOUNT_SUSPENDED');
+      throw new AppError('Account is suspended. Contact Senddly Support.', 403, 'ACCOUNT_SUSPENDED');
     }
 
     let riderProfileId: string | undefined;
     let riderKycStatus: string | undefined;
+    let vehicleId: string | undefined;
+    let vehicleClass: VehicleClass | undefined;
+    let plateNumber: string | undefined;
+    let vehicleMakeModel: string | undefined;
 
     if (profile.role === 'RIDER') {
       const { data: rider } = await supabaseAdmin
@@ -50,6 +56,24 @@ export const requireAuth = async (
 
       riderProfileId = rider?.id;
       riderKycStatus = rider?.kyc_status;
+
+      if (rider?.id) {
+        const { data: vehicle } = await supabaseAdmin
+          .from('fleet_vehicles')
+          .select('id, vehicle_class, plate_number, make_model')
+          .eq('rider_id', rider.id)
+          .eq('is_active', true)
+          .order('updated_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (vehicle && VALID_VEHICLE_CLASSES.has(vehicle.vehicle_class)) {
+          vehicleId = vehicle.id;
+          vehicleClass = vehicle.vehicle_class as VehicleClass;
+          plateNumber = vehicle.plate_number;
+          vehicleMakeModel = vehicle.make_model;
+        }
+      }
     }
 
     req.accessToken = token;
@@ -57,12 +81,18 @@ export const requireAuth = async (
       id: profile.id,
       phone_number: profile.phone_number,
       email: profile.email,
+      first_name: profile.first_name,
+      last_name: profile.last_name,
       full_name: profile.full_name,
       role: profile.role as UserRole,
-      kyc_tier: (profile.kyc_tier === 2 ? 2 : 1),
+      kyc_tier: profile.kyc_tier === 2 ? 2 : 1,
       is_active: profile.is_active,
       rider_profile_id: riderProfileId,
       rider_kyc_status: riderKycStatus,
+      vehicle_id: vehicleId,
+      vehicle_class: vehicleClass,
+      plate_number: plateNumber,
+      vehicle_make_model: vehicleMakeModel,
     };
 
     next();

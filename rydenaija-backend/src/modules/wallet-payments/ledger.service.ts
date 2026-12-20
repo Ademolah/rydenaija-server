@@ -161,7 +161,7 @@ export class LedgerService {
       bankCode: params.bankCode,
       amountNgn: params.amountNgn,
       reference: params.reference,
-      reason: 'Rydenaija Instant Wallet Payout',
+      reason: 'Senddly Instant Wallet Payout',
     });
 
     return { transaction: tx, payout };

@@ -15,12 +15,25 @@ import { logger } from '../../config/logger.js';
 const router = Router();
 
 const bootstrapSchema = z.object({
-  body: z.object({
-    phoneNumber: z.string().min(10).max(20),
-    fullName: z.string().min(2).max(150),
-    email: z.string().email().optional(),
-    role: z.enum(['SENDER', 'MERCHANT', 'RIDER', 'FLEET_OWNER']).default('SENDER'),
-  }),
+  body: z
+    .object({
+      phoneNumber: z.string().min(10).max(20),
+      firstName: z.string().trim().min(2).max(80).optional(),
+      lastName: z.string().trim().min(2).max(80).optional(),
+      fullName: z.string().trim().min(2).max(160).optional(),
+      email: z.string().email().optional(),
+      role: z.enum(['SENDER', 'MERCHANT', 'RIDER', 'FLEET_OWNER']).default('SENDER'),
+    })
+    .superRefine((body, ctx) => {
+      const hasSplit = Boolean(body.firstName) && Boolean(body.lastName);
+      if (!hasSplit && !body.fullName) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'First name and last name are required',
+          path: ['firstName'],
+        });
+      }
+    }),
 });
 
 router.post('/bootstrap', authStrictLimiter, validateRequest(bootstrapSchema), bootstrapProfile);
@@ -30,7 +43,7 @@ router.get('/me', requireAuth, getMe);
 const tier2Schema = z.object({
   body: z.object({
     nin: z.string().regex(/^\d{11}$/, 'NIN must be 11 digits'),
-    isBusiness: z.boolean().optional().default(true),
+    isBusiness: z.boolean().optional().default(false),
   }),
 });
 
@@ -44,7 +57,7 @@ router.post(
 
 const riderOnboardingSchema = z.object({
   body: z.object({
-    nin: z.string().regex(/^\d{11}$/, 'NIN must be 11 digits'),
+    nin: z.string().regex(/^\d{11}$/, 'NIN must be 11 digits').optional(),
     licenseNumber: z.string().min(8).max(40),
     lasdriCardNumber: z.string().max(40).optional(),
     lassraId: z.string().max(40).optional(),

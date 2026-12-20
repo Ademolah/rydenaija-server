@@ -273,7 +273,7 @@ export type Database = {
           is_box_inspected: boolean
           make_model: string
           plate_number: string
-          rider_id: string
+          rider_id: string | null
           roadworthiness_expiry: string
           updated_at: string
           vehicle_class: string
@@ -290,7 +290,7 @@ export type Database = {
           is_box_inspected?: boolean
           make_model: string
           plate_number: string
-          rider_id: string
+          rider_id?: string | null
           roadworthiness_expiry: string
           updated_at?: string
           vehicle_class: string
@@ -306,7 +306,7 @@ export type Database = {
           is_box_inspected?: boolean
           make_model?: string
           plate_number?: string
-          rider_id?: string
+          rider_id?: string | null
           roadworthiness_expiry?: string
           updated_at?: string
           vehicle_class?: string
@@ -514,10 +514,12 @@ export type Database = {
           created_at: string
           email: string | null
           expo_push_token: string | null
+          first_name: string
           full_name: string
           id: string
           is_active: boolean
           kyc_tier: number
+          last_name: string
           nin_hash: string | null
           phone_number: string
           profile_photo_url: string | null
@@ -531,10 +533,12 @@ export type Database = {
           created_at?: string
           email?: string | null
           expo_push_token?: string | null
+          first_name: string
           full_name: string
           id: string
           is_active?: boolean
           kyc_tier?: number
+          last_name: string
           nin_hash?: string | null
           phone_number: string
           profile_photo_url?: string | null
@@ -547,10 +551,12 @@ export type Database = {
           created_at?: string
           email?: string | null
           expo_push_token?: string | null
+          first_name?: string
           full_name?: string
           id?: string
           is_active?: boolean
           kyc_tier?: number
+          last_name?: string
           nin_hash?: string | null
           phone_number?: string
           profile_photo_url?: string | null
@@ -639,6 +645,15 @@ export type Database = {
           sender_offer_fee: number
           tracking_code: string
         }[]
+      }
+      is_approved_online_rider: {
+        Args: Record<PropertyKey, never>
+        Returns: boolean
+      }
+      is_approved_rider: { Args: Record<PropertyKey, never>; Returns: boolean }
+      is_my_rider_profile: {
+        Args: { target_rider_id: string }
+        Returns: boolean
       }
       settle_delivery_earnings: {
         Args: { p_delivery_id: string; p_idempotency_ref: string }
