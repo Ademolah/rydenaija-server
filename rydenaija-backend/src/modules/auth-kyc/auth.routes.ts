@@ -14,14 +14,16 @@ import { logger } from '../../config/logger.js';
 
 const router = Router();
 
+const normalizePhoneKey = (phone: string) => phone.replace(/\D/g, '').slice(-10);
+
 const bootstrapSchema = z.object({
   body: z
     .object({
-      phoneNumber: z.string().min(10).max(20),
+      phoneNumber: z.string().trim().min(10).max(20),
       firstName: z.string().trim().min(2).max(80).optional(),
       lastName: z.string().trim().min(2).max(80).optional(),
       fullName: z.string().trim().min(2).max(160).optional(),
-      email: z.string().email().optional(),
+      email: z.string().trim().email().optional(),
       role: z.enum(['SENDER', 'MERCHANT', 'RIDER', 'FLEET_OWNER']).default('SENDER'),
     })
     .superRefine((body, ctx) => {
@@ -42,7 +44,7 @@ router.get('/me', requireAuth, getMe);
 
 const tier2Schema = z.object({
   body: z.object({
-    nin: z.string().regex(/^\d{11}$/, 'NIN must be 11 digits'),
+    nin: z.string().trim().regex(/^\d{11}$/, 'NIN must be 11 digits'),
     isBusiness: z.boolean().optional().default(false),
   }),
 });
@@ -56,25 +58,38 @@ router.post(
 );
 
 const riderOnboardingSchema = z.object({
-  body: z.object({
-    nin: z.string().regex(/^\d{11}$/, 'NIN must be 11 digits').optional(),
-    licenseNumber: z.string().min(8).max(40),
-    lasdriCardNumber: z.string().max(40).optional(),
-    lassraId: z.string().max(40).optional(),
-    guarantor1Name: z.string().min(2).max(150),
-    guarantor1Phone: z.string().min(10).max(20),
-    guarantor2Name: z.string().min(2).max(150),
-    guarantor2Phone: z.string().min(10).max(20),
-    vehicle: z.object({
-      vehicleClass: z.enum(['BIKE', 'MINI_VAN', 'TRUCK']),
-      plateNumber: z.string().min(5).max(20),
-      makeModel: z.string().min(2).max(100),
-      fuelType: z.enum(['PMS', 'CNG', 'EV']).default('PMS'),
-      boxCapacityLiters: z.number().int().min(20).max(10000).default(55),
-      roadworthinessExpiry: z.string().date(),
-      insuranceExpiry: z.string().date(),
+  body: z
+    .object({
+      nin: z.string().trim().regex(/^\d{11}$/, 'NIN must be 11 digits').optional(),
+      licenseNumber: z.string().trim().min(8).max(40),
+      lasdriCardNumber: z.string().trim().max(40).optional(),
+      lassraId: z.string().trim().max(40).optional(),
+      guarantor1Name: z.string().trim().min(2).max(150),
+      guarantor1Phone: z.string().trim().min(10).max(20),
+      guarantor2Name: z.string().trim().min(2).max(150),
+      guarantor2Phone: z.string().trim().min(10).max(20),
+      vehicle: z.object({
+        vehicleClass: z.enum(['BIKE', 'MINI_VAN', 'TRUCK']),
+        plateNumber: z.string().trim().min(5).max(20),
+        makeModel: z.string().trim().min(2).max(100),
+        fuelType: z.enum(['PMS', 'CNG', 'EV']).default('PMS'),
+        boxCapacityLiters: z.number().int().min(20).max(10000).default(55),
+        roadworthinessExpiry: z.string().date(),
+        insuranceExpiry: z.string().date(),
+      }),
+    })
+    .superRefine((body, ctx) => {
+      if (
+        normalizePhoneKey(body.guarantor1Phone) ===
+        normalizePhoneKey(body.guarantor2Phone)
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Guarantors must have two different phone numbers',
+          path: ['guarantor2Phone'],
+        });
+      }
     }),
-  }),
 });
 
 router.post(

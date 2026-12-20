@@ -4,6 +4,12 @@ import { hashNin } from '../../utils/crypto.js';
 import { kycProvider } from './kyc.provider.js';
 import type { UserRole } from '../../types/express.js';
 
+function stripNinHash<T extends { nin_hash?: unknown }>(row: T): Omit<T, 'nin_hash'> {
+  const safe: Partial<T> = { ...row };
+  delete safe.nin_hash;
+  return safe as Omit<T, 'nin_hash'>;
+}
+
 function resolveNames(params: {
   firstName?: string;
   lastName?: string;
@@ -13,6 +19,13 @@ function resolveNames(params: {
   const cleanLast = params.lastName?.trim() ?? '';
 
   if (cleanFirst && cleanLast) {
+    if (cleanFirst.length < 2 || cleanLast.length < 2) {
+      throw new AppError(
+        'Please provide both your first name and last name exactly as they appear on your NIN.',
+        400,
+        'INVALID_NAME'
+      );
+    }
     return {
       firstName: cleanFirst,
       lastName: cleanLast,
@@ -37,6 +50,17 @@ function resolveNames(params: {
     lastName: derivedLast,
     fullName: `${derivedFirst} ${derivedLast}`,
   };
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return (error as { code?: string } | null)?.code === '23505';
+}
+
+function isNinUniqueViolation(error: unknown): boolean {
+  if (!isUniqueViolation(error)) return false;
+  const errObj = error as { message?: string; details?: string } | null;
+  const text = `${errObj?.message ?? ''} ${errObj?.details ?? ''}`.toLowerCase();
+  return text.includes('nin_hash');
 }
 
 async function assertNinNotLinkedElsewhere(ninDigest: string, userId: string): Promise<void> {
@@ -84,7 +108,7 @@ export class AuthService {
       .maybeSingle();
 
     if (existing) {
-      return existing;
+      return stripNinHash(existing);
     }
 
     const { firstName, lastName, fullName } = resolveNames({
@@ -112,7 +136,7 @@ export class AuthService {
       throw new AppError('Failed to initialize user profile', 500, 'PROFILE_INIT_FAILED', error);
     }
 
-    return created;
+    return stripNinHash(created);
   }
 
   /**
@@ -124,9 +148,10 @@ export class AuthService {
     nin: string;
     isBusiness?: boolean;
   }) {
+    const cleanNin = params.nin.trim();
     const { data: userRow, error: userErr } = await supabaseAdmin
       .from('users')
-      .select('id, role, first_name, last_name, full_name, kyc_tier, nin_hash')
+      .select('*')
       .eq('id', params.userId)
       .single();
 
@@ -140,7 +165,7 @@ export class AuthService {
       fullName: userRow.full_name ?? undefined,
     });
 
-    const ninDigest = hashNin(params.nin.trim());
+    const ninDigest = hashNin(cleanNin);
 
     if (userRow.nin_hash && userRow.nin_hash !== ninDigest) {
       throw new AppError(
@@ -150,13 +175,30 @@ export class AuthService {
       );
     }
 
+    const canUpgradeToMerchant =
+      Boolean(params.isBusiness) && (userRow.role === 'SENDER' || userRow.role === 'MERCHANT');
+
+    // Already verified with the same NIN: avoid spending a repeat Dojah lookup
     if (userRow.kyc_tier === 2 && userRow.nin_hash === ninDigest) {
-      return userRow;
+      if (canUpgradeToMerchant && userRow.role === 'SENDER') {
+        const { data: promoted, error: promoteErr } = await supabaseAdmin
+          .from('users')
+          .update({ role: 'MERCHANT' })
+          .eq('id', params.userId)
+          .select('*')
+          .single();
+
+        if (promoteErr || !promoted) {
+          throw new AppError('Failed to upgrade account to Merchant', 500, 'KYC_UPGRADE_FAILED');
+        }
+        return stripNinHash(promoted);
+      }
+      return stripNinHash(userRow);
     }
 
     await assertNinNotLinkedElsewhere(ninDigest, params.userId);
 
-    const ninVerification = await kycProvider.verifyNin(params.nin, { firstName, lastName });
+    const ninVerification = await kycProvider.verifyNin(cleanNin, { firstName, lastName });
     if (!ninVerification.verified) {
       throw new AppError(
         'We could not find a valid NIMC record for this NIN. Check the 11 digits and try again.',
@@ -173,9 +215,6 @@ export class AuthService {
       );
     }
 
-    const canUpgradeToMerchant =
-      Boolean(params.isBusiness) && (userRow.role === 'SENDER' || userRow.role === 'MERCHANT');
-
     const { data: updated, error } = await supabaseAdmin
       .from('users')
       .update({
@@ -188,7 +227,7 @@ export class AuthService {
       .single();
 
     if (error || !updated) {
-      if ((error as { code?: string } | null)?.code === '23505') {
+      if (isUniqueViolation(error)) {
         throw new AppError(
           'This NIN is already linked to another Senddly account.',
           409,
@@ -198,7 +237,7 @@ export class AuthService {
       throw new AppError('Failed to upgrade account to Tier 2 KYC', 500, 'KYC_UPGRADE_FAILED');
     }
 
-    return updated;
+    return stripNinHash(updated);
   }
 
   /**
@@ -236,9 +275,12 @@ export class AuthService {
     }
 
     let ninDigest = userRow.nin_hash as string | null;
+    const preserveRole = userRow.role === 'FLEET_OWNER' || userRow.role === 'ADMIN';
 
     if (params.nin) {
-      const providedDigest = hashNin(params.nin.trim());
+      const cleanNin = params.nin.trim();
+      const providedDigest = hashNin(cleanNin);
+
       if (ninDigest && ninDigest !== providedDigest) {
         throw new AppError(
           'This NIN does not match the verified NIN on your account.',
@@ -246,14 +288,17 @@ export class AuthService {
           'NIN_ALREADY_LOCKED'
         );
       }
+
       if (!ninDigest) {
         const { firstName, lastName } = resolveNames({
           firstName: userRow.first_name ?? undefined,
           lastName: userRow.last_name ?? undefined,
           fullName: userRow.full_name ?? undefined,
         });
+
         await assertNinNotLinkedElsewhere(providedDigest, params.userId);
-        const ninRes = await kycProvider.verifyNin(params.nin, { firstName, lastName });
+
+        const ninRes = await kycProvider.verifyNin(cleanNin, { firstName, lastName });
         if (!ninRes.verified) {
           throw new AppError(
             'We could not find a valid NIMC record for this NIN.',
@@ -268,6 +313,28 @@ export class AuthService {
             'NIN_NAME_MISMATCH'
           );
         }
+
+        // Persist NIN immediately so downstream license/plate errors don't force a repeat Dojah lookup
+        const { error: userUpdateErr } = await supabaseAdmin
+          .from('users')
+          .update({
+            ...(preserveRole ? {} : { role: 'RIDER' }),
+            kyc_tier: 2,
+            nin_hash: providedDigest,
+          })
+          .eq('id', params.userId);
+
+        if (userUpdateErr) {
+          if (isUniqueViolation(userUpdateErr)) {
+            throw new AppError(
+              'This NIN is already linked to another Senddly account.',
+              409,
+              'DUPLICATE_NIN'
+            );
+          }
+          throw new AppError('Failed to save verified NIN', 500, 'KYC_UPGRADE_FAILED');
+        }
+
         ninDigest = providedDigest;
       }
     } else if (!ninDigest || userRow.kyc_tier !== 2) {
@@ -306,11 +373,18 @@ export class AuthService {
       .single();
 
     if (riderErr || !riderProfile) {
-      if ((riderErr as { code?: string } | null)?.code === '23505') {
+      if (isNinUniqueViolation(riderErr)) {
         throw new AppError(
           'This NIN is already linked to another courier profile.',
           409,
           'DUPLICATE_NIN'
+        );
+      }
+      if (isUniqueViolation(riderErr)) {
+        throw new AppError(
+          'A courier profile with these credentials already exists.',
+          409,
+          'DUPLICATE_RIDER_PROFILE'
         );
       }
       throw new AppError('Failed to save rider KYC profile', 500, 'RIDER_KYC_SAVE_FAILED', riderErr);
@@ -332,7 +406,7 @@ export class AuthService {
       .single();
 
     if (vehErr || !vehicle) {
-      if ((vehErr as { code?: string } | null)?.code === '23505') {
+      if (isUniqueViolation(vehErr)) {
         throw new AppError(
           'This plate number is already registered on Senddly.',
           409,
@@ -342,17 +416,19 @@ export class AuthService {
       throw new AppError('Failed to register dispatch vehicle', 500, 'VEHICLE_SAVE_FAILED', vehErr);
     }
 
-    const preserveRole = userRow.role === 'FLEET_OWNER' || userRow.role === 'ADMIN';
-    await supabaseAdmin
-      .from('users')
-      .update({
-        ...(preserveRole ? {} : { role: 'RIDER' }),
-        kyc_tier: 2,
-        nin_hash: ninDigest,
-      })
-      .eq('id', params.userId);
+    // Ensure role/tier stays aligned when reusing an existing users.nin_hash
+    if (!preserveRole && userRow.role !== 'RIDER') {
+      const { error: roleUpdateErr } = await supabaseAdmin
+        .from('users')
+        .update({ role: 'RIDER', kyc_tier: 2, nin_hash: ninDigest })
+        .eq('id', params.userId);
 
-    return { riderProfile, vehicle };
+      if (roleUpdateErr) {
+        throw new AppError('Failed to finalize courier role', 500, 'KYC_UPGRADE_FAILED');
+      }
+    }
+
+    return { riderProfile: stripNinHash(riderProfile), vehicle };
   }
 }
 

@@ -3,13 +3,45 @@ import { env } from '../../config/env.js';
 import { logger } from '../../config/logger.js';
 import { AppError } from '../../utils/AppError.js';
 
+export interface DojahNinEntity {
+  first_name?: string;
+  last_name?: string;
+  middle_name?: string | null;
+  gender?: string | null;
+  photo?: string | null;
+  date_of_birth?: string | null;
+  phone_number?: string | null;
+  employment_status?: string | null;
+  marital_status?: string | null;
+}
+
+interface DojahNinApiResponse {
+  entity?: DojahNinEntity | null;
+  reference_id?: string;
+  error?: string;
+  message?: string;
+}
+
+export interface VerifiedNinMetadata {
+  gender: string | null;
+  dateOfBirth: string | null;
+  phoneNumber: string | null;
+  employmentStatus: string | null;
+  maritalStatus: string | null;
+  hasPhoto: boolean;
+}
+
 export interface IdentityVerificationResult {
   verified: boolean;
   firstNameMatch: boolean;
   lastNameMatch: boolean;
   fullNameMatch: boolean;
   providerReference: string;
+  nimc?: VerifiedNinMetadata;
 }
+
+const DOJAH_BASE_URL = 'https://api.dojah.io';
+const DOJAH_TIMEOUT_MS = 15_000;
 
 function normalizeName(raw: string | undefined | null): string {
   if (!raw) return '';
@@ -21,9 +53,73 @@ function normalizeName(raw: string | undefined | null): string {
     .trim();
 }
 
+function getDojahHeaders(): { AppId: string; Authorization: string; Accept: string } | null {
+  const appId = env.DOJAH_APP_ID?.trim() ?? '';
+  const secretKey = env.DOJAH_SECRET_KEY?.trim() ?? '';
+
+  if (!appId || !secretKey) {
+    if (env.NODE_ENV === 'production') {
+      throw new AppError(
+        'KYC provider credentials missing in production',
+        500,
+        'KYC_CONFIG_ERROR'
+      );
+    }
+    return null;
+  }
+
+  if (/^Bearer\s+/i.test(secretKey)) {
+    logger.warn(
+      'DOJAH_SECRET_KEY contains a "Bearer " prefix; Dojah expects the raw secret key in Authorization.'
+    );
+  }
+
+  return {
+    AppId: appId,
+    Authorization: secretKey,
+    Accept: 'application/json',
+  };
+}
+
+function extractSafeErrorMeta(err: unknown): {
+  status?: number;
+  upstreamMessage?: string;
+} {
+  if (!axios.isAxiosError(err)) {
+    return {
+      upstreamMessage: err instanceof Error ? err.message : 'Unknown gateway error',
+    };
+  }
+
+  const data = err.response?.data as { error?: unknown; message?: unknown } | undefined;
+  const rawMessage =
+    typeof data?.error === 'string'
+      ? data.error
+      : typeof data?.message === 'string'
+        ? data.message
+        : err.message;
+
+  // Never log err.config (contains Authorization/AppId headers and query params like ?nin=...)
+  return {
+    status: err.response?.status,
+    upstreamMessage: rawMessage,
+  };
+}
+
+function isNinNotFoundError(status?: number, upstreamMessage?: string): boolean {
+  if (status === 404) return true;
+  if (status !== 400 && status !== 422) return false;
+  const msg = (upstreamMessage ?? '').toLowerCase();
+  return (
+    msg.includes('not found') ||
+    msg.includes('no record') ||
+    msg.includes('invalid nin')
+  );
+}
+
 export class KycProvider {
   /**
-   * Verifies a Nigerian NIN via Dojah API and strictly matches first + last name.
+   * Verifies a Nigerian NIN via Dojah GET /api/v1/kyc/nin and strictly matches first + last name.
    */
   async verifyNin(
     nin: string,
@@ -44,10 +140,8 @@ export class KycProvider {
       );
     }
 
-    if (!env.DOJAH_APP_ID || !env.DOJAH_SECRET_KEY) {
-      if (env.NODE_ENV === 'production') {
-        throw new AppError('KYC provider credentials missing in production', 500, 'KYC_CONFIG_ERROR');
-      }
+    const headers = getDojahHeaders();
+    if (!headers) {
       logger.warn('DOJAH credentials not set — using non-production sandbox NIN verification');
       return {
         verified: true,
@@ -59,20 +153,20 @@ export class KycProvider {
     }
 
     try {
-      const response = await axios.get('https://api.dojah.io/api/v1/kyc/nin', {
-        params: { nin: cleanNin },
-        headers: {
-          AppId: env.DOJAH_APP_ID,
-          Authorization: env.DOJAH_SECRET_KEY,
-        },
-        timeout: 10_000,
-      });
+      const response = await axios.get<DojahNinApiResponse>(
+        `${DOJAH_BASE_URL}/api/v1/kyc/nin`,
+        {
+          params: { nin: cleanNin },
+          headers,
+          timeout: DOJAH_TIMEOUT_MS,
+        }
+      );
 
-      const entity = response.data?.entity as
-        | { first_name?: string; middle_name?: string; last_name?: string }
-        | undefined;
+      const entity = response.data?.entity;
+      const rawFirst = typeof entity?.first_name === 'string' ? entity.first_name.trim() : '';
+      const rawLast = typeof entity?.last_name === 'string' ? entity.last_name.trim() : '';
 
-      if (!entity?.first_name || !entity?.last_name) {
+      if (!entity || !rawFirst || !rawLast) {
         return {
           verified: false,
           firstNameMatch: false,
@@ -82,9 +176,9 @@ export class KycProvider {
         };
       }
 
-      const nimcFirst = normalizeName(entity.first_name);
+      const nimcFirst = normalizeName(rawFirst);
       const nimcMiddle = normalizeName(entity.middle_name);
-      const nimcLast = normalizeName(entity.last_name);
+      const nimcLast = normalizeName(rawLast);
 
       // Exact match on first name (also permits "first middle" in the first-name box)
       const firstNameMatch =
@@ -100,9 +194,19 @@ export class KycProvider {
         lastNameMatch,
         fullNameMatch: firstNameMatch && lastNameMatch,
         providerReference: response.data?.reference_id ?? `DOJAH-${Date.now()}`,
+        nimc: {
+          gender: entity.gender ?? null,
+          dateOfBirth: entity.date_of_birth ?? null,
+          phoneNumber: entity.phone_number ?? null,
+          employmentStatus: entity.employment_status ?? null,
+          maritalStatus: entity.marital_status ?? null,
+          hasPhoto: typeof entity.photo === 'string' && entity.photo.trim().length > 0,
+        },
       };
     } catch (err) {
-      if (axios.isAxiosError(err) && err.response?.status === 404) {
+      const meta = extractSafeErrorMeta(err);
+
+      if (isNinNotFoundError(meta.status, meta.upstreamMessage)) {
         return {
           verified: false,
           firstNameMatch: false,
@@ -112,13 +216,7 @@ export class KycProvider {
         };
       }
 
-      logger.error(
-        {
-          status: axios.isAxiosError(err) ? err.response?.status : undefined,
-          err: err instanceof Error ? err.message : err,
-        },
-        'Dojah NIN verification API failure'
-      );
+      logger.error(meta, 'Dojah NIN verification API failure');
       throw new AppError(
         'Unable to verify NIN with NIMC gateway at this moment',
         502,
@@ -131,14 +229,14 @@ export class KycProvider {
    * Verifies a Nigerian FRSC Rider's Card / Driver's License via Dojah.
    */
   async verifyFrscLicense(licenseNumber: string): Promise<IdentityVerificationResult> {
-    if (licenseNumber.trim().length < 8) {
+    const cleanLicense = licenseNumber.trim();
+    if (cleanLicense.length < 8) {
       throw new AppError('Invalid FRSC license number format', 400, 'INVALID_LICENSE_FORMAT');
     }
 
-    if (!env.DOJAH_APP_ID || !env.DOJAH_SECRET_KEY) {
-      if (env.NODE_ENV === 'production') {
-        throw new AppError('KYC provider credentials missing in production', 500, 'KYC_CONFIG_ERROR');
-      }
+    const headers = getDojahHeaders();
+    if (!headers) {
+      logger.warn('DOJAH credentials not set — using non-production sandbox FRSC verification');
       return {
         verified: true,
         firstNameMatch: true,
@@ -149,13 +247,13 @@ export class KycProvider {
     }
 
     try {
-      const response = await axios.get('https://api.dojah.io/api/v1/kyc/dl', {
-        params: { license_number: licenseNumber.trim() },
-        headers: {
-          AppId: env.DOJAH_APP_ID,
-          Authorization: env.DOJAH_SECRET_KEY,
-        },
-        timeout: 10_000,
+      const response = await axios.get<{
+        entity?: { license_no?: string };
+        reference_id?: string;
+      }>(`${DOJAH_BASE_URL}/api/v1/kyc/dl`, {
+        params: { license_number: cleanLicense },
+        headers,
+        timeout: DOJAH_TIMEOUT_MS,
       });
 
       const valid = Boolean(response.data?.entity?.license_no);
@@ -167,7 +265,7 @@ export class KycProvider {
         providerReference: response.data?.reference_id ?? `DOJAH-FRSC-${Date.now()}`,
       };
     } catch (err) {
-      logger.error({ err }, 'Dojah FRSC license verification failed');
+      logger.error(extractSafeErrorMeta(err), 'Dojah FRSC license verification failed');
       throw new AppError('Unable to verify FRSC license right now', 502, 'KYC_GATEWAY_ERROR');
     }
   }
@@ -181,10 +279,9 @@ export class KycProvider {
       throw new AppError('Invalid CAC RC/BN registration number format', 400, 'INVALID_CAC_FORMAT');
     }
 
-    if (!env.DOJAH_APP_ID || !env.DOJAH_SECRET_KEY) {
-      if (env.NODE_ENV === 'production') {
-        throw new AppError('KYC provider credentials missing in production', 500, 'KYC_CONFIG_ERROR');
-      }
+    const headers = getDojahHeaders();
+    if (!headers) {
+      logger.warn('DOJAH credentials not set — using non-production sandbox CAC verification');
       return {
         verified: true,
         firstNameMatch: true,
@@ -195,13 +292,13 @@ export class KycProvider {
     }
 
     try {
-      const response = await axios.get('https://api.dojah.io/api/v1/kyc/cac', {
+      const response = await axios.get<{
+        entity?: { company_name?: string };
+        reference_id?: string;
+      }>(`${DOJAH_BASE_URL}/api/v1/kyc/cac`, {
         params: { rc_number: cleaned },
-        headers: {
-          AppId: env.DOJAH_APP_ID,
-          Authorization: env.DOJAH_SECRET_KEY,
-        },
-        timeout: 10_000,
+        headers,
+        timeout: DOJAH_TIMEOUT_MS,
       });
 
       const valid = Boolean(response.data?.entity?.company_name);
@@ -213,7 +310,7 @@ export class KycProvider {
         providerReference: response.data?.reference_id ?? `DOJAH-CAC-${Date.now()}`,
       };
     } catch (err) {
-      logger.error({ err }, 'Dojah CAC verification failed');
+      logger.error(extractSafeErrorMeta(err), 'Dojah CAC verification failed');
       throw new AppError('Unable to verify CAC registration right now', 502, 'KYC_GATEWAY_ERROR');
     }
   }
