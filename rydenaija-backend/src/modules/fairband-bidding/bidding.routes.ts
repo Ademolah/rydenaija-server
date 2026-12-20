@@ -24,6 +24,17 @@ const quoteSchema = z.object({
   }),
 });
 
+const cancelDeliverySchema = z.object({
+  params: z.object({ deliveryId: z.string().uuid() }),
+  body: z
+    .object({
+      reason: z.string().trim().min(2).max(250).optional(),
+    })
+    .optional()
+    .default({}),
+});
+
+
 router.post('/quote', requireAuth, validateRequest(quoteSchema), async (req, res, next) => {
   try {
     const quote = await fairBandEngine.calculateCorridor(req.body);
@@ -196,5 +207,28 @@ router.post(
     }
   }
 );
+
+
+router.post(
+  '/deliveries/:deliveryId/cancel',
+  requireAuth,
+  requireRole('SENDER', 'MERCHANT'),
+  requireIdempotency,
+  validateRequest(cancelDeliverySchema),
+  async (req, res, next) => {
+    try {
+      const cancelled = await biddingService.cancelDelivery({
+        deliveryId: req.params.deliveryId as string,
+        senderId: req.user!.id,
+        reason: req.body?.reason,
+      });
+
+      res.json({ status: 'success', data: cancelled });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 
 export default router;

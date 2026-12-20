@@ -67,6 +67,12 @@ export interface ServerToClientEvents {
     totalPaid: number;
     dropoffPin: string;
   }) => void;
+  'delivery:cancelled': (payload: {
+    deliveryId: string;
+    trackingCode: string;
+    cancelledBy: string;
+    reason: string | null;
+  }) => void;
   'socket:error': (payload: { code: string; message: string }) => void;
 }
 

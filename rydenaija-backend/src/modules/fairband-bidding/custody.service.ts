@@ -1,5 +1,6 @@
 import { supabaseAdmin } from '../../config/supabase.js';
 import { AppError } from '../../utils/AppError.js';
+import { sendPushNotification } from '../../utils/push.js';
 import { getIO } from '../../sockets/index.js';
 
 export class CustodyService {
@@ -51,10 +52,24 @@ export class CustodyService {
       throw new AppError('Failed to transition delivery to IN_TRANSIT', 500, 'PICKUP_UPDATE_FAILED');
     }
 
-    getIO().to(`delivery:${delivery.id}`).emit('delivery:status_changed', {
-      deliveryId: delivery.id,
-      status: 'IN_TRANSIT',
-      updatedAt: now,
+    getIO()
+      .to(`delivery:${delivery.id}`)
+      .to(`user:${delivery.sender_id}`)
+      .emit('delivery:status_changed', {
+        deliveryId: delivery.id,
+        status: 'IN_TRANSIT',
+        updatedAt: now,
+      });
+
+    void sendPushNotification({
+      userId: delivery.sender_id,
+      title: 'Parcel picked up',
+      body: `Order ${updated.tracking_code} is now in transit to ${updated.dropoff_address}.`,
+      data: {
+        deliveryId: updated.id,
+        trackingCode: updated.tracking_code,
+        type: 'DELIVERY_STATUS_CHANGED',
+      },
     });
 
     return updated;
@@ -130,10 +145,24 @@ export class CustodyService {
       throw new AppError('Delivery marked delivered, but wallet settlement failed', 500, 'SETTLEMENT_ERROR', settleErr);
     }
 
-    getIO().to(`delivery:${delivery.id}`).emit('delivery:status_changed', {
-      deliveryId: delivery.id,
-      status: 'DELIVERED',
-      updatedAt: now,
+    getIO()
+      .to(`delivery:${delivery.id}`)
+      .to(`user:${delivery.sender_id}`)
+      .emit('delivery:status_changed', {
+        deliveryId: delivery.id,
+        status: 'DELIVERED',
+        updatedAt: now,
+      });
+
+    void sendPushNotification({
+      userId: delivery.sender_id,
+      title: 'Parcel delivered',
+      body: `Order ${completed.tracking_code} has been delivered to ${completed.dropoff_address}.`,
+      data: {
+        deliveryId: completed.id,
+        trackingCode: completed.tracking_code,
+        type: 'DELIVERY_DELIVERED',
+      },
     });
 
     return { delivery: completed, settlement };

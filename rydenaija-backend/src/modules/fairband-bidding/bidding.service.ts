@@ -18,7 +18,7 @@ import { batchingService } from '../geo-dispatch/batching.service.js';
 import { geoService } from '../geo-dispatch/geo.service.js';
 import { getIO } from '../../sockets/index.js';
 
-const BID_TTL_MS = 15_000; // Change to 45_000 or 60_000 if 15s feels too short
+const BID_TTL_MS = 20_000; // Change to 45_000 or 60_000 if 15s feels too short
 
 export class BiddingService {
   async createDeliveryOrder(params: {
@@ -359,6 +359,116 @@ export class BiddingService {
       await lock.release().catch(() => undefined);
     }
   }
+
+  /**
+ * Cancels a delivery before pickup under a Redis Redlock distributed lock.
+ */
+async cancelDelivery(params: {
+  deliveryId: string;
+  senderId: string;
+  reason?: string;
+}) {
+  const lock = await redlock.acquire([`delivery:lock:${params.deliveryId}`], 10_000);
+
+  try {
+    const { data: delivery, error } = await supabaseAdmin
+      .from('deliveries')
+      .select('id, tracking_code, sender_id, rider_id, status')
+      .eq('id', params.deliveryId)
+      .single();
+
+    if (error || !delivery || delivery.sender_id !== params.senderId) {
+      throw new AppError('Delivery not found or unauthorized', 404, 'DELIVERY_NOT_FOUND');
+    }
+
+    if (delivery.status === 'CANCELLED') {
+      throw new AppError('This delivery has already been cancelled', 409, 'ALREADY_CANCELLED');
+    }
+
+    const cancellableStatuses = new Set(['FAIRBAND_OPEN', 'ASSIGNED']);
+    if (!cancellableStatuses.has(delivery.status)) {
+      throw new AppError(
+        'Deliveries cannot be cancelled once the rider has arrived or picked up the parcel',
+        409,
+        'CANCELLATION_NOT_ALLOWED'
+      );
+    }
+
+    // Collect pending bidders before rejecting them so we can notify their phones
+    const { data: pendingBids } = await supabaseAdmin
+      .from('delivery_bids')
+      .select('rider_id')
+      .eq('delivery_id', params.deliveryId)
+      .eq('status', 'PENDING');
+
+    const riderIdsToNotify = new Set<string>();
+    if (delivery.rider_id) riderIdsToNotify.add(delivery.rider_id);
+    for (const bid of pendingBids ?? []) {
+      if (bid.rider_id) riderIdsToNotify.add(bid.rider_id);
+    }
+
+    const now = new Date().toISOString();
+    const cleanReason = params.reason?.trim() || null;
+
+    const { data: updatedDelivery, error: updateError } = await supabaseAdmin
+      .from('deliveries')
+      .update({
+        status: 'CANCELLED',
+        cancellation_reason: cleanReason,
+        cancelled_by: params.senderId,
+        updated_at: now,
+      })
+      .eq('id', params.deliveryId)
+      .select('*')
+      .single();
+
+    if (updateError || !updatedDelivery) {
+      throw new AppError('Failed to cancel delivery', 500, 'CANCEL_FAILED', updateError);
+    }
+
+    if ((pendingBids ?? []).length > 0) {
+      await supabaseAdmin
+        .from('delivery_bids')
+        .update({ status: 'REJECTED' })
+        .eq('delivery_id', params.deliveryId)
+        .eq('status', 'PENDING');
+    }
+
+    if (riderIdsToNotify.size > 0) {
+      const { data: riders } = await supabaseAdmin
+        .from('rider_profiles')
+        .select('user_id')
+        .in('id', Array.from(riderIdsToNotify));
+
+      const io = getIO();
+      const wasAssigned = delivery.status === 'ASSIGNED';
+
+      for (const r of riders ?? []) {
+        io.to(`user:${r.user_id}`).emit('delivery:cancelled', {
+          deliveryId: updatedDelivery.id,
+          trackingCode: updatedDelivery.tracking_code,
+          cancelledBy: params.senderId,
+          reason: cleanReason,
+        });
+
+        void sendPushNotification({
+          userId: r.user_id,
+          title: wasAssigned ? 'Assigned delivery cancelled' : 'Delivery request cancelled',
+          body: cleanReason
+            ? `Order ${updatedDelivery.tracking_code} was cancelled: ${cleanReason}`
+            : `Order ${updatedDelivery.tracking_code} was cancelled by the sender.`,
+          data: { deliveryId: updatedDelivery.id, type: 'DELIVERY_CANCELLED' },
+        });
+      }
+    }
+
+    return updatedDelivery;
+  } finally {
+    await lock.release().catch(() => undefined);
+  }
+}
+
+
 }
 
 export const biddingService = new BiddingService();

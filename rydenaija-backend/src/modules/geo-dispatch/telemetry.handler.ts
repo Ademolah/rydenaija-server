@@ -1,6 +1,6 @@
 import type { Socket } from 'socket.io';
 import { z } from 'zod';
-import { geoService } from './geo.service';
+import { geoService } from './geo.service.js';
 import { supabaseAdmin } from '../../config/supabase.js';
 import { redis } from '../../config/redis.js';
 import { logger } from '../../config/logger.js';
@@ -41,25 +41,85 @@ function haversineMeters(
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+function toValidPoint(lat: unknown, lng: unknown): { lat: number; lng: number } | null {
+  const latNum = typeof lat === 'number' ? lat : typeof lat === 'string' && lat.trim() !== '' ? Number(lat) : NaN;
+  const lngNum = typeof lng === 'number' ? lng : typeof lng === 'string' && lng.trim() !== '' ? Number(lng) : NaN;
+  if (
+    !Number.isFinite(latNum) ||
+    !Number.isFinite(lngNum) ||
+    Math.abs(latNum) > 90 ||
+    Math.abs(lngNum) > 180
+  ) {
+    return null;
+  }
+  return { lat: latNum, lng: lngNum };
+}
+
 function parsePoint(raw: unknown): { lat: number; lng: number } | null {
   if (!raw) return null;
 
-  // PostgREST / GeoJSON format: { type: 'Point', coordinates: [lng, lat] }
-  if (
-    typeof raw === 'object' &&
-    'coordinates' in raw &&
-    Array.isArray((raw as { coordinates: unknown[] }).coordinates)
-  ) {
-    const [lng, lat] = (raw as { coordinates: number[] }).coordinates;
-    if (typeof lat === 'number' && typeof lng === 'number') return { lat, lng };
+  // PostgREST / GeoJSON object: { type: 'Point', coordinates: [lng, lat] }
+  if (typeof raw === 'object') {
+    const obj = raw as {
+      coordinates?: unknown;
+      lat?: unknown;
+      lng?: unknown;
+      latitude?: unknown;
+      longitude?: unknown;
+    };
+    if (Array.isArray(obj.coordinates) && obj.coordinates.length >= 2) {
+      return toValidPoint(obj.coordinates[1], obj.coordinates[0]);
+    }
+    return toValidPoint(obj.lat ?? obj.latitude, obj.lng ?? obj.longitude);
   }
 
-  // WKT format: "POINT(lng lat)" or "SRID=4326;POINT(lng lat)"
-  if (typeof raw === 'string') {
-    const match = raw.match(/POINT\(\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\)/i);
-    if (match) {
-      return { lng: Number(match[1]), lat: Number(match[2]) };
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+
+  // JSON-encoded GeoJSON string
+  if (trimmed.startsWith('{')) {
+    try {
+      return parsePoint(JSON.parse(trimmed));
+    } catch {
+      return null;
     }
+  }
+
+  // WKT format: "POINT(lng lat)" or "SRID=4326;POINT ZM(lng lat ...)"
+  const wktMatch = trimmed.match(
+    /POINT\s*(?:ZM|Z|M)?\s*\(\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)/i
+  );
+  if (wktMatch) {
+    return toValidPoint(wktMatch[2], wktMatch[1]);
+  }
+
+  // PostGIS EWKB / ISO WKB hex string returned by Supabase PostgREST
+  if (
+    /^[0-9a-fA-F]+$/.test(trimmed) &&
+    trimmed.length >= 42 &&
+    trimmed.length % 2 === 0
+  ) {
+    const buf = Buffer.from(trimmed, 'hex');
+    const endian = buf[0];
+    if (endian !== 0 && endian !== 1) return null;
+
+    const littleEndian = endian === 1;
+    const geomType = littleEndian ? buf.readUInt32LE(1) : buf.readUInt32BE(1);
+    const baseType = geomType & 0x1fffffff;
+    const isPoint =
+      baseType === 1 ||
+      baseType === 1001 ||
+      baseType === 2001 ||
+      baseType === 3001;
+    if (!isPoint) return null;
+
+    const hasSrid = (geomType & 0x20000000) !== 0;
+    const offset = hasSrid ? 9 : 5;
+    if (buf.length < offset + 16) return null;
+
+    const lng = littleEndian ? buf.readDoubleLE(offset) : buf.readDoubleBE(offset);
+    const lat = littleEndian ? buf.readDoubleLE(offset + 8) : buf.readDoubleBE(offset + 8);
+    return toValidPoint(lat, lng);
   }
 
   return null;
@@ -76,9 +136,9 @@ async function checkAndNotifyApproaching(
 
   const { data: delivery } = await supabaseAdmin
     .from('deliveries')
-    .select('id, sender_id, status, dropoff_location, dropoff_address')
+    .select('id, tracking_code, sender_id, status, dropoff_location, dropoff_address')
     .eq('id', deliveryId)
-    .single();
+    .maybeSingle();
 
   if (!delivery || !['PICKED_UP', 'IN_TRANSIT'].includes(delivery.status)) {
     return;
@@ -98,7 +158,11 @@ async function checkAndNotifyApproaching(
     userId: delivery.sender_id,
     title: 'Rider is almost there',
     body: `Your courier is less than 500m from ${delivery.dropoff_address}. Get the 4-digit delivery PIN ready.`,
-    data: { deliveryId: delivery.id, type: 'RIDER_APPROACHING' },
+    data: {
+      deliveryId: delivery.id,
+      trackingCode: delivery.tracking_code,
+      type: 'RIDER_APPROACHING',
+    },
   });
 }
 

@@ -10,6 +10,7 @@ import {
   upgradeTier2,
 } from './auth.controller.js';
 import { supabaseAdmin } from '../../config/supabase.js';
+import { logger } from '../../config/logger.js';
 
 const router = Router();
 
@@ -73,7 +74,12 @@ router.post(
 
 const pushTokenSchema = z.object({
   body: z.object({
-    expoPushToken: z.string().min(10).max(255),
+    expoPushToken: z
+      .string()
+      .trim()
+      .regex(/^Expo(nent)?PushToken\[.+\]$/, 'Invalid Expo push token format')
+      .max(255)
+      .nullable(),
   }),
 });
 
@@ -83,10 +89,37 @@ router.post(
   validateRequest(pushTokenSchema),
   async (req, res, next) => {
     try {
-      await supabaseAdmin
+      const rawToken = req.body.expoPushToken as string | null;
+      const token = rawToken ? rawToken.trim() : null;
+
+      if (token) {
+        // Prevent cross-account / cross-role leaks when switching logins on one device
+        const { error: dedupeError } = await supabaseAdmin
+          .from('users')
+          .update({ expo_push_token: null })
+          .eq('expo_push_token', token)
+          .neq('id', req.user!.id);
+
+        if (dedupeError) {
+          logger.warn(
+            { err: dedupeError, userId: req.user!.id },
+            'Failed to clear duplicate expo_push_token from previous account'
+          );
+        }
+      }
+
+      const { error: updateError } = await supabaseAdmin
         .from('users')
-        .update({ expo_push_token: req.body.expoPushToken })
+        .update({ expo_push_token: token })
         .eq('id', req.user!.id);
+
+      if (updateError) {
+        logger.error(
+          { err: updateError, userId: req.user!.id },
+          'Failed to save expo_push_token'
+        );
+        return next(new Error('Failed to update push token'));
+      }
 
       res.json({ status: 'success' });
     } catch (err) {
