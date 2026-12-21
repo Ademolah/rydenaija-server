@@ -40,7 +40,8 @@ export interface IdentityVerificationResult {
   nimc?: VerifiedNinMetadata;
 }
 
-const DOJAH_BASE_URL = 'https://api.dojah.io';
+
+const DOJAH_BASE_URL = env.DOJAH_BASE_URL
 const DOJAH_TIMEOUT_MS = 15_000;
 
 function normalizeName(raw: string | undefined | null): string {

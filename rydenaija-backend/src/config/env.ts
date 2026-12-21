@@ -25,6 +25,7 @@ const envSchema = z.object({
   TERMII_API_KEY: z.string().optional(),
   DOJAH_APP_ID: z.string().optional(),
   DOJAH_SECRET_KEY: z.string().optional(),
+  DOJAH_BASE_URL : z.string().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);
