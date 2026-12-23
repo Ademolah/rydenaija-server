@@ -61,13 +61,20 @@ const riderOnboardingSchema = z.object({
   body: z
     .object({
       nin: z.string().trim().regex(/^\d{11}$/, 'NIN must be 11 digits').optional(),
-      licenseNumber: z.string().trim().min(8).max(40),
+      // Replace lines 64-70 (and adjust guarantor1Name/guarantor1Phone right above line 69):
+      licenseNumber: z.string().trim().min(8).max(40).optional(),
       lasdriCardNumber: z.string().trim().max(40).optional(),
       lassraId: z.string().trim().max(40).optional(),
-      guarantor1Name: z.string().trim().min(2).max(150),
-      guarantor1Phone: z.string().trim().min(10).max(20),
-      guarantor2Name: z.string().trim().min(2).max(150),
-      guarantor2Phone: z.string().trim().min(10).max(20),
+      guarantor1Name: z.string().trim().min(3, 'Guarantor name must be at least 3 characters').max(150),
+      guarantor1Phone: z
+        .string()
+        .trim()
+        .refine(
+          (val) => normalizePhoneKey(val).length === 10,
+          'Enter a valid Nigerian phone number (11 digits starting with 0, or 10 digits after +234).'
+        ),
+      guarantor2Name: z.string().trim().min(3).max(150).optional(),
+      guarantor2Phone: z.string().trim().min(10).max(20).optional(),
       vehicle: z.object({
         vehicleClass: z.enum(['BIKE', 'MINI_VAN', 'TRUCK']),
         plateNumber: z.string().trim().min(5).max(20),
@@ -80,15 +87,15 @@ const riderOnboardingSchema = z.object({
     })
     .superRefine((body, ctx) => {
       if (
-        normalizePhoneKey(body.guarantor1Phone) ===
-        normalizePhoneKey(body.guarantor2Phone)
-      ) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: 'Guarantors must have two different phone numbers',
-          path: ['guarantor2Phone'],
-        });
-      }
+      body.guarantor2Phone &&
+      normalizePhoneKey(body.guarantor1Phone) === normalizePhoneKey(body.guarantor2Phone)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Guarantor phone numbers must be different.',
+        path: ['guarantor2Phone'],
+      });
+    }
     }),
 });
 

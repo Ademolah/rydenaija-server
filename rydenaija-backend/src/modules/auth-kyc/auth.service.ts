@@ -247,13 +247,13 @@ export class AuthService {
   async submitRiderKyc(params: {
     userId: string;
     nin?: string;
-    licenseNumber: string;
+    licenseNumber?: string;
     lasdriCardNumber?: string;
     lassraId?: string;
     guarantor1Name: string;
     guarantor1Phone: string;
-    guarantor2Name: string;
-    guarantor2Phone: string;
+    guarantor2Name?: string;
+    guarantor2Phone?: string;
     vehicle: {
       vehicleClass: 'BIKE' | 'MINI_VAN' | 'TRUCK';
       plateNumber: string;
@@ -347,26 +347,23 @@ export class AuthService {
 
     await assertNinNotLinkedElsewhere(ninDigest, params.userId);
 
-    const licenseRes = await kycProvider.verifyFrscLicense(params.licenseNumber);
-    if (!licenseRes.verified) {
-      throw new AppError('FRSC Rider/Driver license check failed.', 400, 'LICENSE_CHECK_FAILED');
-    }
+    
 
     const { data: riderProfile, error: riderErr } = await supabaseAdmin
       .from('rider_profiles')
       .upsert(
         {
           user_id: params.userId,
-          license_number: params.licenseNumber.trim().toUpperCase(),
-          lasdri_card_number: params.lasdriCardNumber?.trim() ?? null,
-          lassra_id: params.lassraId?.trim() ?? null,
+          license_number: null,
+          lasdri_card_number: params.lasdriCardNumber?.trim() || null,
+          lassra_id: params.lassraId?.trim() || null,
           nin_hash: ninDigest,
           kyc_status: 'UNDER_REVIEW',
           guarantor_1_name: params.guarantor1Name.trim(),
           guarantor_1_phone: params.guarantor1Phone.trim(),
-          guarantor_2_name: params.guarantor2Name.trim(),
-          guarantor_2_phone: params.guarantor2Phone.trim(),
-        },
+          guarantor_2_name: params.guarantor2Name?.trim() || null,
+          guarantor_2_phone: params.guarantor2Phone?.trim() || null,
+                  },
         { onConflict: 'user_id' }
       )
       .select('*')

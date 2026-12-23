@@ -433,7 +433,7 @@ export type Database = {
           kyc_status: string
           lasdri_card_number: string | null
           lassra_id: string | null
-          license_number: string
+          license_number: string | null
           lifetime_deliveries: number
           nin_hash: string
           on_time_rate: number
@@ -460,7 +460,7 @@ export type Database = {
           kyc_status?: string
           lasdri_card_number?: string | null
           lassra_id?: string | null
-          license_number: string
+          license_number: string | null
           lifetime_deliveries?: number
           nin_hash: string
           on_time_rate?: number
@@ -486,7 +486,7 @@ export type Database = {
           kyc_status?: string
           lasdri_card_number?: string | null
           lassra_id?: string | null
-          license_number?: string
+          license_number?: string | null
           lifetime_deliveries?: number
           nin_hash?: string
           on_time_rate?: number
