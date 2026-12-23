@@ -105,9 +105,21 @@ export class CustodyService {
 
     if (delivery.is_pod && !delivery.pod_settled) {
       throw new AppError(
-        'Pay-on-Delivery (PoD) doorstep virtual account transfer has not settled yet.',
+        'Pay-on-Delivery payment has not been confirmed yet. Collect payment first.',
         402,
         'POD_UNSETTLED'
+      );
+    }
+
+    if (
+      !delivery.is_pod &&
+      ['CARD', 'BANK_TRANSFER'].includes(delivery.payment_method) &&
+      delivery.payment_status !== 'PAID'
+    ) {
+      throw new AppError(
+        'Payment has not been confirmed yet. Tap "Make payment here" to collect payment.',
+        402,
+        'PAYMENT_REQUIRED'
       );
     }
 

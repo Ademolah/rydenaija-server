@@ -1,9 +1,22 @@
+import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { verifyPaystackSignature } from '../../utils/crypto.js';
-import { AppError } from '../../utils/AppError.js';
+import { supabaseAdmin } from '../../config/supabase.js';
 import { logger } from '../../config/logger.js';
-import { podEscrowService } from './pod-escrow.service.js';
+import { AppError } from '../../utils/AppError.js';
+import { verifyPaystackSignature } from '../../utils/crypto.js';
+import { getIO } from '../../sockets/index.js';
 import { ledgerService } from './ledger.service.js';
+import { podEscrowService } from './pod-escrow.service.js';
+import type { PaystackVerifyResult } from './paystack.service.js';
+
+function buildEventKey(eventName: string, rawBody: Buffer, data: Record<string, unknown>): string {
+  const idPart = data.id ?? data.transfer_code ?? data.reference;
+  if (idPart) {
+    return `${eventName}:${String(idPart)}`;
+  }
+  const digest = crypto.createHash('sha256').update(rawBody).digest('hex').slice(0, 24);
+  return `${eventName}:${digest}`;
+}
 
 export const handlePaystackWebhook = async (
   req: Request,
@@ -12,48 +25,247 @@ export const handlePaystackWebhook = async (
 ): Promise<void> => {
   try {
     const signature = req.headers['x-paystack-signature'] as string | undefined;
-    const rawPayload = req.rawBody ?? JSON.stringify(req.body);
 
-    if (!verifyPaystackSignature(rawPayload, signature)) {
+    // Never fall back to JSON.stringify(req.body) — verify strictly against the raw Buffer
+    if (!req.rawBody || !Buffer.isBuffer(req.rawBody)) {
+      throw new AppError('Missing raw webhook body', 400, 'MISSING_RAW_BODY');
+    }
+
+    if (!verifyPaystackSignature(req.rawBody, signature)) {
       logger.warn({ ip: req.ip }, 'Rejected Paystack webhook with invalid HMAC signature');
       throw new AppError('Invalid webhook signature', 401, 'INVALID_WEBHOOK_SIGNATURE');
     }
 
-    const event = req.body as {
-      event: string;
-      data?: {
-        reference?: string;
-        amount?: number; // in kobo
-        metadata?: {
-          purpose?: 'POD_ESCROW' | 'WALLET_TOPUP';
-          deliveryId?: string;
-          userId?: string;
-        };
-      };
+    const body = req.body as {
+      event?: string;
+      data?: Record<string, unknown>;
     };
 
-    if (event.event === 'charge.success' && event.data?.reference && event.data.amount) {
-      const amountNgn = Number((event.data.amount / 100).toFixed(2));
-      const meta = event.data.metadata ?? {};
+    const eventName = String(body.event ?? '');
+    const data = body.data ?? {};
+    const eventKey = buildEventKey(eventName, req.rawBody, data);
 
-      if (meta.purpose === 'POD_ESCROW' && meta.deliveryId) {
-        await podEscrowService.settleDoorstepPodPayment({
-          deliveryId: meta.deliveryId,
-          amountPaidNgn: amountNgn,
-          gatewayReference: event.data.reference,
-        });
-      } else if (meta.userId) {
-        await ledgerService.creditWallet({
-          userId: meta.userId,
-          amountNgn,
-          txType: 'WALLET_TOPUP',
-          reference: `PAYSTACK:${event.data.reference}`,
-          metadata: { gateway: 'paystack' },
-        });
-      }
+    // Webhook idempotency guard
+    const { data: existingEvent } = await supabaseAdmin
+      .from('webhook_events')
+      .select('id, status')
+      .eq('event_key', eventKey)
+      .maybeSingle();
+
+    if (existingEvent && ['PROCESSED', 'IGNORED'].includes(existingEvent.status)) {
+      res.status(200).json({ received: true, duplicate: true });
+      return;
     }
 
-    res.status(200).json({ received: true });
+    let webhookEventId = existingEvent?.id;
+    if (!webhookEventId) {
+      const { data: created } = await supabaseAdmin
+        .from('webhook_events')
+        .insert({
+          provider: 'PAYSTACK',
+          event_key: eventKey,
+          event_type: eventName,
+          payload: body as never,
+          status: 'PROCESSING',
+        })
+        .select('id')
+        .single();
+      webhookEventId = created?.id;
+    }
+
+    try {
+      // 1. Charge success (delivery checkout or wallet top-up)
+      if (eventName === 'charge.success' && data.reference && data.amount) {
+        const reference = String(data.reference);
+        const verified: PaystackVerifyResult = {
+          transactionId: Number(data.id ?? 0),
+          reference,
+          status: String(data.status ?? 'success').toLowerCase(),
+          amountKobo: Math.round(Number(data.amount)),
+          currency: String(data.currency ?? 'NGN').toUpperCase(),
+          channel: data.channel ? String(data.channel) : null,
+          feesKobo: Math.round(Number(data.fees ?? 0)),
+          paidAt: data.paid_at ? String(data.paid_at) : null,
+          metadata:
+            data.metadata && typeof data.metadata === 'object'
+              ? (data.metadata as Record<string, unknown>)
+              : {},
+        };
+
+        const result = await podEscrowService.processVerifiedCharge({ reference, verified });
+
+        // Legacy fallback for standalone wallet top-ups initialized outside payment_transactions
+        if (
+          result.outcome === 'UNKNOWN_REFERENCE' &&
+          verified.metadata.purpose === 'WALLET_TOPUP' &&
+          typeof verified.metadata.userId === 'string' &&
+          verified.currency === 'NGN'
+        ) {
+          await ledgerService.creditWallet({
+            userId: verified.metadata.userId,
+            amountNgn: Number((verified.amountKobo / 100).toFixed(2)),
+            txType: 'WALLET_TOPUP',
+            reference: `PAYSTACK:${reference}`,
+            metadata: { gateway: 'paystack', channel: verified.channel },
+          });
+        }
+      }
+
+      // 2. Rider payout transfer events
+      else if (eventName === 'transfer.success' && data.reference) {
+        const reference = String(data.reference);
+        const { data: payout } = await supabaseAdmin
+          .from('payout_requests')
+          .update({
+            status: 'SUCCESS',
+            processed_at: new Date().toISOString(),
+            failure_reason: null,
+          })
+          .eq('reference', reference)
+          .select('user_id, reference, amount_kobo')
+          .maybeSingle();
+
+        if (payout) {
+          getIO().to(`user:${payout.user_id}`).emit('wallet:payout_updated', {
+            reference: payout.reference,
+            status: 'SUCCESS',
+            amountNgn: Number((Number(payout.amount_kobo) / 100).toFixed(2)),
+          });
+        }
+      } else if (
+        (eventName === 'transfer.failed' || eventName === 'transfer.reversed') &&
+        data.reference
+      ) {
+        const reference = String(data.reference);
+        const reason = String(data.reason ?? `Paystack ${eventName}`);
+
+        const reversalTx = await ledgerService.reverseWithdrawal({
+          originalReference: reference,
+          reason,
+        });
+
+        const nextStatus = eventName === 'transfer.reversed' ? 'REVERSED' : 'FAILED';
+        const { data: payout } = await supabaseAdmin
+          .from('payout_requests')
+          .update({
+            status: nextStatus,
+            failure_reason: reason,
+            reversal_ledger_tx_id: reversalTx.id,
+            processed_at: new Date().toISOString(),
+          })
+          .eq('reference', reference)
+          .select('user_id, reference, amount_kobo')
+          .maybeSingle();
+
+        if (payout) {
+          getIO().to(`user:${payout.user_id}`).emit('wallet:payout_updated', {
+            reference: payout.reference,
+            status: nextStatus,
+            reason,
+            refundedToWallet: true,
+            amountNgn: Number((Number(payout.amount_kobo) / 100).toFixed(2)),
+          });
+        }
+      }
+
+      // 3. Refund lifecycle webhooks
+      else if (eventName.startsWith('refund.') && data.id) {
+        const paystackRefundId = Number(data.id);
+        const statusMap: Record<string, string> = {
+          'refund.pending': 'PENDING',
+          'refund.processing': 'PROCESSING',
+          'refund.needs-attention': 'NEEDS_ATTENTION',
+          'refund.processed': 'PROCESSED',
+          'refund.failed': 'FAILED',
+        };
+        const mappedStatus = statusMap[eventName];
+
+        if (mappedStatus) {
+          const { data: refundRow } = await supabaseAdmin
+            .from('payment_refunds')
+            .update({
+              status: mappedStatus,
+              resolved_at: mappedStatus === 'PROCESSED' ? new Date().toISOString() : null,
+            })
+            .eq('paystack_refund_id', paystackRefundId)
+            .select('payment_transaction_id, delivery_id, refund_type')
+            .maybeSingle();
+
+          if (refundRow) {
+            if (refundRow.refund_type !== 'AUTO_OVERPAYMENT' && refundRow.refund_type !== 'AUTO_DUPLICATE') {
+              const ptxStatus =
+                mappedStatus === 'PROCESSED'
+                  ? 'REFUNDED'
+                  : mappedStatus === 'NEEDS_ATTENTION'
+                    ? 'REFUND_NEEDS_ATTENTION'
+                    : mappedStatus === 'FAILED'
+                      ? 'REFUND_FAILED'
+                      : 'REFUND_PROCESSING';
+
+              await supabaseAdmin
+                .from('payment_transactions')
+                .update({ status: ptxStatus })
+                .eq('id', refundRow.payment_transaction_id);
+
+              if (refundRow.delivery_id && mappedStatus === 'PROCESSED') {
+                await supabaseAdmin
+                  .from('deliveries')
+                  .update({ payment_status: 'REFUNDED' })
+                  .eq('id', refundRow.delivery_id);
+              }
+            }
+
+            if (refundRow.delivery_id) {
+              getIO().to(`delivery:${refundRow.delivery_id}`).emit('delivery:refund_updated', {
+                deliveryId: refundRow.delivery_id,
+                status: mappedStatus,
+              });
+            }
+          }
+        }
+      }
+
+      // 4. Dispute / chargeback alert
+      else if (eventName === 'charge.dispute.create') {
+        const tx = data.transaction as { reference?: string } | undefined;
+        if (tx?.reference) {
+          const { data: ptx } = await supabaseAdmin
+            .from('payment_transactions')
+            .update({ status: 'DISPUTED' })
+            .eq('reference', tx.reference)
+            .select('delivery_id')
+            .maybeSingle();
+
+          if (ptx?.delivery_id) {
+            await supabaseAdmin
+              .from('deliveries')
+              .update({ payment_status: 'DISPUTED' })
+              .eq('id', ptx.delivery_id);
+          }
+        }
+      }
+
+      if (webhookEventId) {
+        await supabaseAdmin
+          .from('webhook_events')
+          .update({ status: 'PROCESSED', processed_at: new Date().toISOString() })
+          .eq('id', webhookEventId);
+      }
+
+      res.status(200).json({ received: true });
+    } catch (processingErr) {
+      if (webhookEventId) {
+        await supabaseAdmin
+          .from('webhook_events')
+          .update({
+            status: 'FAILED',
+            error_message:
+              processingErr instanceof Error ? processingErr.message : 'Processing failed',
+          })
+          .eq('id', webhookEventId);
+      }
+      throw processingErr;
+    }
   } catch (err) {
     next(err);
   }

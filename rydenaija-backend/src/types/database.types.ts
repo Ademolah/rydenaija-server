@@ -76,7 +76,10 @@ export type Database = {
           live_tracking_token: string
           package_category: string
           package_description: string | null
+          paid_amount_kobo: number
+          payment_confirmed_at: string | null
           payment_method: string
+          payment_status: string
           picked_up_at: string | null
           pickup_address: string
           pickup_location: unknown
@@ -119,7 +122,10 @@ export type Database = {
           live_tracking_token: string
           package_category?: string
           package_description?: string | null
+          paid_amount_kobo?: number
+          payment_confirmed_at?: string | null
           payment_method?: string
+          payment_status?: string
           picked_up_at?: string | null
           pickup_address: string
           pickup_location: unknown
@@ -161,7 +167,10 @@ export type Database = {
           live_tracking_token?: string
           package_category?: string
           package_description?: string | null
+          paid_amount_kobo?: number
+          payment_confirmed_at?: string | null
           payment_method?: string
+          payment_status?: string
           picked_up_at?: string | null
           pickup_address?: string
           pickup_location?: unknown
@@ -417,6 +426,283 @@ export type Database = {
           },
         ]
       }
+      payment_refunds: {
+        Row: {
+          amount_kobo: number
+          created_at: string
+          currency: string
+          customer_bank_account_number: string | null
+          customer_bank_code: string | null
+          delivery_id: string | null
+          failure_reason: string | null
+          id: string
+          initiated_by: string | null
+          payment_transaction_id: string
+          paystack_refund_id: number | null
+          reason: string
+          reference: string
+          refund_type: string
+          resolved_at: string | null
+          status: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          amount_kobo: number
+          created_at?: string
+          currency?: string
+          customer_bank_account_number?: string | null
+          customer_bank_code?: string | null
+          delivery_id?: string | null
+          failure_reason?: string | null
+          id?: string
+          initiated_by?: string | null
+          payment_transaction_id: string
+          paystack_refund_id?: number | null
+          reason: string
+          reference: string
+          refund_type: string
+          resolved_at?: string | null
+          status?: string
+          updated_at?: string
+        }
+        Update: {
+          amount_kobo?: number
+          created_at?: string
+          currency?: string
+          customer_bank_account_number?: string | null
+          customer_bank_code?: string | null
+          delivery_id?: string | null
+          failure_reason?: string | null
+          id?: string
+          initiated_by?: string | null
+          payment_transaction_id?: string
+          paystack_refund_id?: number | null
+          reason?: string
+          reference?: string
+          refund_type?: string
+          resolved_at?: string | null
+          status?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "payment_refunds_delivery_id_fkey"
+            columns: ["delivery_id"]
+            isOneToOne: false
+            referencedRelation: "deliveries"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "payment_refunds_initiated_by_fkey"
+            columns: ["initiated_by"]
+            isOneToOne: false
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "payment_refunds_payment_transaction_id_fkey"
+            columns: ["payment_transaction_id"]
+            isOneToOne: false
+            referencedRelation: "payment_transactions"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      payment_transactions: {
+        Row: {
+          authorization_url: string | null
+          channel: string | null
+          created_at: string
+          currency: string
+          delivery_fee_kobo: number
+          delivery_id: string | null
+          expected_amount_kobo: number
+          gateway_fee_kobo: number
+          id: string
+          initiated_by_user_id: string | null
+          item_amount_kobo: number
+          metadata: NonNullable<Json>
+          paid_amount_kobo: number | null
+          paid_at: string | null
+          payer_email: string | null
+          payer_user_id: string | null
+          paystack_access_code: string | null
+          paystack_transaction_id: number | null
+          purpose: string
+          reference: string
+          status: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          authorization_url?: string | null
+          channel?: string | null
+          created_at?: string
+          currency?: string
+          delivery_fee_kobo?: number
+          delivery_id?: string | null
+          expected_amount_kobo: number
+          gateway_fee_kobo?: number
+          id?: string
+          initiated_by_user_id?: string | null
+          item_amount_kobo?: number
+          metadata?: NonNullable<Json>
+          paid_amount_kobo?: number | null
+          paid_at?: string | null
+          payer_email?: string | null
+          payer_user_id?: string | null
+          paystack_access_code?: string | null
+          paystack_transaction_id?: number | null
+          purpose: string
+          reference: string
+          status?: string
+          updated_at?: string
+        }
+        Update: {
+          authorization_url?: string | null
+          channel?: string | null
+          created_at?: string
+          currency?: string
+          delivery_fee_kobo?: number
+          delivery_id?: string | null
+          expected_amount_kobo?: number
+          gateway_fee_kobo?: number
+          id?: string
+          initiated_by_user_id?: string | null
+          item_amount_kobo?: number
+          metadata?: NonNullable<Json>
+          paid_amount_kobo?: number | null
+          paid_at?: string | null
+          payer_email?: string | null
+          payer_user_id?: string | null
+          paystack_access_code?: string | null
+          paystack_transaction_id?: number | null
+          purpose?: string
+          reference?: string
+          status?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "payment_transactions_delivery_id_fkey"
+            columns: ["delivery_id"]
+            isOneToOne: false
+            referencedRelation: "deliveries"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "payment_transactions_initiated_by_user_id_fkey"
+            columns: ["initiated_by_user_id"]
+            isOneToOne: false
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "payment_transactions_payer_user_id_fkey"
+            columns: ["payer_user_id"]
+            isOneToOne: false
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      payout_requests: {
+        Row: {
+          account_name: string
+          account_number: string
+          amount_kobo: number
+          bank_code: string
+          bank_name: string | null
+          created_at: string
+          debit_ledger_tx_id: string | null
+          failure_reason: string | null
+          id: string
+          paystack_recipient_code: string
+          paystack_transfer_code: string | null
+          processed_at: string | null
+          reference: string
+          reversal_ledger_tx_id: string | null
+          status: string
+          transfer_fee_kobo: number
+          updated_at: string
+          user_id: string
+          wallet_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          account_name: string
+          account_number: string
+          amount_kobo: number
+          bank_code: string
+          bank_name?: string | null
+          created_at?: string
+          debit_ledger_tx_id?: string | null
+          failure_reason?: string | null
+          id?: string
+          paystack_recipient_code: string
+          paystack_transfer_code?: string | null
+          processed_at?: string | null
+          reference: string
+          reversal_ledger_tx_id?: string | null
+          status?: string
+          transfer_fee_kobo?: number
+          updated_at?: string
+          user_id: string
+          wallet_id: string
+        }
+        Update: {
+          account_name?: string
+          account_number?: string
+          amount_kobo?: number
+          bank_code?: string
+          bank_name?: string | null
+          created_at?: string
+          debit_ledger_tx_id?: string | null
+          failure_reason?: string | null
+          id?: string
+          paystack_recipient_code?: string
+          paystack_transfer_code?: string | null
+          processed_at?: string | null
+          reference?: string
+          reversal_ledger_tx_id?: string | null
+          status?: string
+          transfer_fee_kobo?: number
+          updated_at?: string
+          user_id?: string
+          wallet_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "payout_requests_debit_ledger_tx_id_fkey"
+            columns: ["debit_ledger_tx_id"]
+            isOneToOne: false
+            referencedRelation: "ledger_transactions"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "payout_requests_reversal_ledger_tx_id_fkey"
+            columns: ["reversal_ledger_tx_id"]
+            isOneToOne: false
+            referencedRelation: "ledger_transactions"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "payout_requests_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: false
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "payout_requests_wallet_id_fkey"
+            columns: ["wallet_id"]
+            isOneToOne: false
+            referencedRelation: "wallets"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       rider_profiles: {
         Row: {
           created_at: string
@@ -439,7 +725,12 @@ export type Database = {
           on_time_rate: number
           payout_account_name: string | null
           payout_account_number: string | null
+          payout_account_verified_at: string | null
           payout_bank_code: string | null
+          payout_bank_name: string | null
+          payout_name_match: string | null
+          payout_recipient_code: string | null
+          payout_updated_at: string | null
           rating: number
           updated_at: string
           user_id: string
@@ -460,13 +751,18 @@ export type Database = {
           kyc_status?: string
           lasdri_card_number?: string | null
           lassra_id?: string | null
-          license_number: string | null
+          license_number?: string | null
           lifetime_deliveries?: number
           nin_hash: string
           on_time_rate?: number
           payout_account_name?: string | null
           payout_account_number?: string | null
+          payout_account_verified_at?: string | null
           payout_bank_code?: string | null
+          payout_bank_name?: string | null
+          payout_name_match?: string | null
+          payout_recipient_code?: string | null
+          payout_updated_at?: string | null
           rating?: number
           updated_at?: string
           user_id: string
@@ -492,7 +788,12 @@ export type Database = {
           on_time_rate?: number
           payout_account_name?: string | null
           payout_account_number?: string | null
+          payout_account_verified_at?: string | null
           payout_bank_code?: string | null
+          payout_bank_name?: string | null
+          payout_name_match?: string | null
+          payout_recipient_code?: string | null
+          payout_updated_at?: string | null
           rating?: number
           updated_at?: string
           user_id?: string
@@ -607,11 +908,77 @@ export type Database = {
           },
         ]
       }
+      webhook_events: {
+        Row: {
+          error_message: string | null
+          event_key: string
+          event_type: string
+          id: string
+          payload: NonNullable<Json>
+          processed_at: string | null
+          provider: string
+          received_at: string
+          status: string
+        }
+        ComputedFields: never
+        Insert: {
+          error_message?: string | null
+          event_key: string
+          event_type: string
+          id?: string
+          payload: NonNullable<Json>
+          processed_at?: string | null
+          provider?: string
+          received_at?: string
+          status?: string
+        }
+        Update: {
+          error_message?: string | null
+          event_key?: string
+          event_type?: string
+          id?: string
+          payload?: NonNullable<Json>
+          processed_at?: string | null
+          provider?: string
+          received_at?: string
+          status?: string
+        }
+        Relationships: []
+      }
     }
     Views: {
       [_ in never]: never
     }
     Functions: {
+      credit_wallet_atomic: {
+        Args: {
+          p_amount_ngn: number
+          p_delivery_id?: string
+          p_metadata?: Json
+          p_reference: string
+          p_tx_type: string
+          p_user_id: string
+        }
+        Returns: {
+          amount: number
+          balance_after: number
+          balance_before: number
+          created_at: string
+          delivery_id: string | null
+          direction: string
+          id: string
+          metadata: NonNullable<Json>
+          reference: string
+          tx_type: string
+          wallet_id: string
+        }
+        SetofOptions: {
+          from: "*"
+          to: "ledger_transactions"
+          isOneToOne: true
+          isSetofReturn: false
+        }
+      }
       find_open_deliveries_near_rider: {
         Args: {
           p_lat: number
@@ -654,6 +1021,59 @@ export type Database = {
       is_my_rider_profile: {
         Args: { target_rider_id: string }
         Returns: boolean
+      }
+      reserve_withdrawal_atomic: {
+        Args: {
+          p_amount_ngn: number
+          p_metadata?: Json
+          p_reference: string
+          p_user_id: string
+        }
+        Returns: {
+          amount: number
+          balance_after: number
+          balance_before: number
+          created_at: string
+          delivery_id: string | null
+          direction: string
+          id: string
+          metadata: NonNullable<Json>
+          reference: string
+          tx_type: string
+          wallet_id: string
+        }
+        SetofOptions: {
+          from: "*"
+          to: "ledger_transactions"
+          isOneToOne: true
+          isSetofReturn: false
+        }
+      }
+      reverse_withdrawal_atomic: {
+        Args: {
+          p_original_reference: string
+          p_reason?: string
+          p_reversal_reference: string
+        }
+        Returns: {
+          amount: number
+          balance_after: number
+          balance_before: number
+          created_at: string
+          delivery_id: string | null
+          direction: string
+          id: string
+          metadata: NonNullable<Json>
+          reference: string
+          tx_type: string
+          wallet_id: string
+        }
+        SetofOptions: {
+          from: "*"
+          to: "ledger_transactions"
+          isOneToOne: true
+          isSetofReturn: false
+        }
       }
       settle_delivery_earnings: {
         Args: { p_delivery_id: string; p_idempotency_ref: string }

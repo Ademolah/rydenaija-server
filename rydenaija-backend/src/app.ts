@@ -12,6 +12,7 @@ import biddingRoutes from './modules/fairband-bidding/bidding.routes.js';
 import walletRoutes from './modules/wallet-payments/wallet.routes.js';
 import fleetRoutes from './modules/fleet-portal/fleet.routes.js';
 import safetyRoutes from './modules/safety-comms/safety.routes.js';
+import { handlePaystackWebhook } from './modules/wallet-payments/webhook.controller.js';
 
 export const createApp = () => {
   const app = express();
@@ -36,6 +37,8 @@ export const createApp = () => {
       },
     })
   );
+
+  app.post('/api/v1/wallet/webhooks/paystack', handlePaystackWebhook);
 
   app.use(globalApiLimiter);
 

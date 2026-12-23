@@ -65,7 +65,33 @@ export interface ServerToClientEvents {
   'pod:escrow:settled': (payload: {
     deliveryId: string;
     totalPaid: number;
-    dropoffPin: string;
+  }) => void;
+  'pod:dropoff_pin:ready': (payload: {
+    deliveryId: string;
+    dropoffPin: string | null;
+  }) => void;
+  'delivery:payment_updated': (payload: {
+    deliveryId: string;
+    status: string;
+    refundQueued?: boolean;
+  }) => void;
+  'delivery:payment_confirmed': (payload: {
+    deliveryId: string;
+    paymentStatus: string;
+    amountNgn: number;
+    channel: string | null;
+    overpaidRefundQueued: boolean;
+  }) => void;
+  'delivery:refund_updated': (payload: {
+    deliveryId: string;
+    status: string;
+  }) => void;
+  'wallet:payout_updated': (payload: {
+    reference: string;
+    status: string;
+    amountNgn: number;
+    reason?: string;
+    refundedToWallet?: boolean;
   }) => void;
   'delivery:cancelled': (payload: {
     deliveryId: string;

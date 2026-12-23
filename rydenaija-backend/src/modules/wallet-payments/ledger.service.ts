@@ -1,6 +1,11 @@
 import { supabaseAdmin } from '../../config/supabase.js';
+import { logger } from '../../config/logger.js';
 import { AppError } from '../../utils/AppError.js';
-import { paystackService } from './paystack.service.js';
+import {
+  computeNameMatchStatus,
+  generateDeterministicReference,
+} from '../../utils/crypto.js';
+import { isDefinitivePaystackRejection, paystackService } from './paystack.service.js';
 
 export type LedgerTxType =
   | 'WALLET_TOPUP'
@@ -11,11 +16,52 @@ export type LedgerTxType =
   | 'FLEET_REMITTANCE_SPLIT'
   | 'BANK_PAYOUT_WITHDRAWAL'
   | 'CANCELLATION_COMPENSATION'
-  | 'REFUND_CREDIT';
+  | 'REFUND_CREDIT'
+  | 'PAYOUT_REVERSAL_CREDIT'
+  | 'REVERSAL_DEBIT'
+  | 'CHARGEBACK_RESERVE_DEBIT';
+
+function mapRpcError(err: { message?: string } | null, fallback: string): AppError {
+  const msg = err?.message ?? '';
+  if (msg.includes('INVALID_AMOUNT')) {
+    return new AppError('Amount must be greater than zero', 400, 'INVALID_AMOUNT');
+  }
+  if (msg.includes('MIN_WITHDRAWAL_500')) {
+    return new AppError('Minimum bank withdrawal is ₦500', 400, 'MIN_WITHDRAWAL_500');
+  }
+  if (msg.includes('WALLET_NOT_FOUND')) {
+    return new AppError('User wallet not found', 404, 'WALLET_NOT_FOUND');
+  }
+  if (msg.includes('WALLET_FROZEN')) {
+    return new AppError('Wallet is frozen for compliance review', 403, 'WALLET_FROZEN');
+  }
+  if (msg.includes('INSUFFICIENT_FUNDS')) {
+    return new AppError('Insufficient available Naira wallet balance', 400, 'INSUFFICIENT_FUNDS');
+  }
+  if (msg.includes('REFERENCE_CONFLICT')) {
+    return new AppError('Idempotency reference belongs to another wallet', 409, 'REFERENCE_CONFLICT');
+  }
+  return new AppError(fallback, 500, 'LEDGER_RPC_FAILED', err);
+}
+
+function mapTransferStatus(rawStatus: string): string {
+  switch (rawStatus.toLowerCase()) {
+    case 'success':
+      return 'SUCCESS';
+    case 'otp':
+      return 'PENDING_OTP';
+    case 'failed':
+      return 'FAILED';
+    case 'reversed':
+      return 'REVERSED';
+    default:
+      return 'PROCESSING';
+  }
+}
 
 export class LedgerService {
   /**
-   * Idempotently credits a user's Naira wallet and appends an immutable ledger row.
+   * Atomically and idempotently credits a user's wallet using FOR UPDATE locking in Postgres.
    */
   async creditWallet(params: {
     userId: string;
@@ -25,146 +71,343 @@ export class LedgerService {
     deliveryId?: string;
     metadata?: Record<string, unknown>;
   }) {
-    if (params.amountNgn <= 0) {
-      throw new AppError('Credit amount must be greater than zero', 400, 'INVALID_AMOUNT');
+    const { data, error } = await supabaseAdmin.rpc('credit_wallet_atomic', {
+      p_user_id: params.userId,
+      p_amount_ngn: Number(params.amountNgn.toFixed(2)),
+      p_tx_type: params.txType,
+      p_reference: params.reference,
+      ...(params.deliveryId ? { p_delivery_id: params.deliveryId } : {}),
+      p_metadata: (params.metadata ?? {}) as never,
+    });
+
+    if (error) {
+      throw mapRpcError(error, 'Failed to credit wallet atomically');
     }
 
-    // Check idempotency first
-    const { data: existingTx } = await supabaseAdmin
-      .from('ledger_transactions')
-      .select('*')
-      .eq('reference', params.reference)
-      .maybeSingle();
-
-    if (existingTx) {
-      return existingTx;
-    }
-
-    const { data: wallet, error: walletErr } = await supabaseAdmin
-      .from('wallets')
-      .select('*')
-      .eq('user_id', params.userId)
-      .single();
-
-    if (walletErr || !wallet) {
-      throw new AppError('User wallet not found', 404, 'WALLET_NOT_FOUND');
-    }
-
-    const balanceBefore = Number(wallet.available_balance);
-    const balanceAfter = Number((balanceBefore + params.amountNgn).toFixed(2));
-
-    const { error: updateErr } = await supabaseAdmin
-      .from('wallets')
-      .update({ available_balance: balanceAfter })
-      .eq('id', wallet.id)
-      .eq('available_balance', wallet.available_balance); // Optimistic concurrency guard
-
-    if (updateErr) {
-      throw new AppError('Concurrent wallet update conflict; please retry', 409, 'WALLET_CONFLICT');
-    }
-
-    const { data: tx, error: txErr } = await supabaseAdmin
-      .from('ledger_transactions')
-      .insert({
-        wallet_id: wallet.id,
-        delivery_id: params.deliveryId ?? null,
-        direction: 'CREDIT',
-        amount: params.amountNgn,
-        balance_before: balanceBefore,
-        balance_after: balanceAfter,
-        tx_type: params.txType,
-        reference: params.reference,
-        metadata: (params.metadata ?? {}) as never,
-      })
-      .select('*')
-      .single();
-
-    if (txErr || !tx) {
-      throw new AppError('Failed to append credit ledger entry', 500, 'LEDGER_INSERT_FAILED', txErr);
-    }
-
-    return tx;
+    return data;
   }
 
   /**
-   * Debits a user's wallet and initiates an instant Nigerian NUBAN bank payout.
+   * Atomically reverses a failed or reversed bank payout back to the user's available balance.
    */
-  async withdrawToBank(params: {
-    userId: string;
-    amountNgn: number;
-    accountNumber: string;
-    bankCode: string;
-    reference: string;
+  async reverseWithdrawal(params: {
+    originalReference: string;
+    reason: string;
   }) {
-    if (params.amountNgn < 500) {
-      throw new AppError('Minimum bank withdrawal is ₦500', 400, 'MIN_WITHDRAWAL_500');
+    const reversalReference = `${params.originalReference}_rev`.slice(0, 64);
+
+    const { data, error } = await supabaseAdmin.rpc('reverse_withdrawal_atomic', {
+      p_original_reference: params.originalReference,
+      p_reversal_reference: reversalReference,
+      p_reason: params.reason,
+    });
+
+    if (error) {
+      throw mapRpcError(error, 'Failed to reverse withdrawal to wallet');
     }
 
-    const { data: wallet } = await supabaseAdmin
-      .from('wallets')
-      .select('*')
-      .eq('user_id', params.userId)
+    return data;
+  }
+
+  /**
+   * Reads the rider's saved payout bank account (never exposes raw recipient tokens).
+   */
+  async getSavedBankAccount(riderProfileId: string) {
+    const { data, error } = await supabaseAdmin
+      .from('rider_profiles')
+      .select(
+        'payout_account_number, payout_bank_code, payout_bank_name, payout_account_name, payout_name_match, payout_account_verified_at'
+      )
+      .eq('id', riderProfileId)
       .single();
 
-    if (!wallet || wallet.is_frozen) {
-      throw new AppError('Wallet unavailable or frozen for compliance review', 403, 'WALLET_FROZEN');
+    if (error || !data || !data.payout_account_number || !data.payout_bank_code) {
+      return null;
     }
 
-    const balanceBefore = Number(wallet.available_balance);
-    if (balanceBefore < params.amountNgn) {
-      throw new AppError('Insufficient available Naira wallet balance', 400, 'INSUFFICIENT_FUNDS');
-    }
+    return {
+      accountNumber: data.payout_account_number,
+      accountLast4: data.payout_account_number.slice(-4),
+      bankCode: data.payout_bank_code,
+      bankName: data.payout_bank_name,
+      accountName: data.payout_account_name,
+      nameMatch: data.payout_name_match ?? 'MISMATCH_REVIEW',
+      verifiedAt: data.payout_account_verified_at,
+    };
+  }
+
+  /**
+   * Verifies a NUBAN account, compares it to the rider's NIN legal name,
+   * creates a reusable Paystack transfer recipient, and saves it on rider_profiles.
+   */
+  async saveRiderBankAccount(params: {
+    riderProfileId: string;
+    legalName: string;
+    accountNumber: string;
+    bankCode: string;
+    bankName?: string;
+  }) {
+    const banks = await paystackService.listNigerianBanks();
+    const matchedBank = banks.find((b) => b.code === params.bankCode.trim());
+    const resolvedBankName = matchedBank?.name ?? params.bankName?.trim() ?? 'Nigerian Bank';
 
     const accountName = await paystackService.resolveBankAccount(
       params.accountNumber,
       params.bankCode
     );
 
-    const balanceAfter = Number((balanceBefore - params.amountNgn).toFixed(2));
+    const nameMatch = computeNameMatchStatus(params.legalName, accountName);
 
-    const { error: debitErr } = await supabaseAdmin
-      .from('wallets')
-      .update({ available_balance: balanceAfter })
-      .eq('id', wallet.id)
-      .eq('available_balance', wallet.available_balance);
+    const recipientCode = await paystackService.createTransferRecipient({
+      accountName,
+      accountNumber: params.accountNumber.trim(),
+      bankCode: params.bankCode.trim(),
+    });
 
-    if (debitErr) {
-      throw new AppError('Wallet balance changed during withdrawal; retry', 409, 'WALLET_CONFLICT');
+    const now = new Date().toISOString();
+
+    const { error } = await supabaseAdmin
+      .from('rider_profiles')
+      .update({
+        payout_account_number: params.accountNumber.trim(),
+        payout_bank_code: params.bankCode.trim(),
+        payout_bank_name: resolvedBankName,
+        payout_account_name: accountName,
+        payout_recipient_code: recipientCode,
+        payout_name_match: nameMatch,
+        payout_account_verified_at: now,
+        payout_updated_at: now,
+      })
+      .eq('id', params.riderProfileId);
+
+    if (error) {
+      throw new AppError('Could not save verified bank account', 500, 'BANK_SAVE_FAILED', error);
     }
 
-    const { data: tx, error: txErr } = await supabaseAdmin
-      .from('ledger_transactions')
-      .insert({
-        wallet_id: wallet.id,
-        direction: 'DEBIT',
-        amount: params.amountNgn,
-        balance_before: balanceBefore,
-        balance_after: balanceAfter,
-        tx_type: 'BANK_PAYOUT_WITHDRAWAL',
-        reference: params.reference,
-        metadata: {
-          accountNumber: params.accountNumber,
-          bankCode: params.bankCode,
+    return {
+      accountNumber: params.accountNumber.trim(),
+      accountLast4: params.accountNumber.trim().slice(-4),
+      bankCode: params.bankCode.trim(),
+      bankName: resolvedBankName,
+      accountName,
+      nameMatch,
+      verifiedAt: now,
+    };
+  }
+
+  /**
+   * Debits the wallet atomically and initiates a Paystack Transfer to the saved (or verified) account.
+   * Uses a deterministic Paystack-safe reference and refuses blind rollback on ambiguous timeouts.
+   */
+  async withdrawToBank(params: {
+    userId: string;
+    riderProfileId?: string | null;
+    legalName: string;
+    amountNgn: number;
+    idempotencyKey: string;
+    accountNumber?: string;
+    bankCode?: string;
+  }) {
+    if (params.amountNgn < 500) {
+      throw new AppError('Minimum bank withdrawal is ₦500', 400, 'MIN_WITHDRAWAL_500');
+    }
+
+    const amountNgn = Number(params.amountNgn.toFixed(2));
+    const amountKobo = Math.round(amountNgn * 100);
+    const reference = generateDeterministicReference('wd', params.userId, params.idempotencyKey);
+
+    // Return existing payout if the client retried with the same Idempotency-Key
+    const { data: existingPayout } = await supabaseAdmin
+      .from('payout_requests')
+      .select('*')
+      .eq('reference', reference)
+      .maybeSingle();
+
+    if (existingPayout) {
+      return { payoutRequest: existingPayout, idempotentReplay: true };
+    }
+
+    // Resolve recipient from saved bank account (preferred) or explicit NUBAN input
+    let bankCode = params.bankCode?.trim() ?? '';
+    let bankName: string | null = null;
+    let accountNumber = params.accountNumber?.trim() ?? '';
+    let accountName = '';
+    let recipientCode = '';
+
+    if (params.riderProfileId && (!accountNumber || !bankCode)) {
+      const { data: rp } = await supabaseAdmin
+        .from('rider_profiles')
+        .select(
+          'payout_account_number, payout_bank_code, payout_bank_name, payout_account_name, payout_recipient_code, payout_name_match'
+        )
+        .eq('id', params.riderProfileId)
+        .single();
+
+      if (!rp?.payout_recipient_code || !rp.payout_account_number || !rp.payout_bank_code) {
+        throw new AppError(
+          'Add and verify your bank account in Earnings before withdrawing.',
+          400,
+          'NO_BANK_ACCOUNT'
+        );
+      }
+
+      if (rp.payout_name_match === 'MISMATCH_REVIEW') {
+        throw new AppError(
+          'Your saved bank account name does not match your verified NIN name. Update it or contact Support.',
+          403,
+          'PAYOUT_NAME_MISMATCH'
+        );
+      }
+
+      bankCode = rp.payout_bank_code;
+      bankName = rp.payout_bank_name;
+      accountNumber = rp.payout_account_number;
+      accountName = rp.payout_account_name ?? params.legalName;
+      recipientCode = rp.payout_recipient_code;
+    } else {
+      if (!/^\d{10}$/.test(accountNumber) || !bankCode) {
+        throw new AppError(
+          'Provide a valid 10-digit NUBAN account number and bank code.',
+          400,
+          'INVALID_BANK_ACCOUNT'
+        );
+      }
+      accountName = await paystackService.resolveBankAccount(accountNumber, bankCode);
+      const nameMatch = computeNameMatchStatus(params.legalName, accountName);
+      if (params.riderProfileId && nameMatch === 'MISMATCH_REVIEW') {
+        throw new AppError(
+          'Bank account name must match your verified NIN name for instant payouts.',
+          403,
+          'PAYOUT_NAME_MISMATCH'
+        );
+      }
+      const banks = await paystackService.listNigerianBanks();
+      bankName = banks.find((b) => b.code === bankCode)?.name ?? null;
+      recipientCode = await paystackService.createTransferRecipient({
+        accountName,
+        accountNumber,
+        bankCode,
+      });
+    }
+
+    // 1. Atomically debit wallet via Postgres FOR UPDATE lock
+    const { data: debitTx, error: rpcErr } = await supabaseAdmin.rpc(
+      'reserve_withdrawal_atomic',
+      {
+        p_user_id: params.userId,
+        p_amount_ngn: amountNgn,
+        p_reference: reference,
+        p_metadata: {
+          accountNumberLast4: accountNumber.slice(-4),
+          bankCode,
+          bankName,
           accountName,
-        } as never,
+        },
+      }
+    );
+
+    if (rpcErr || !debitTx) {
+      throw mapRpcError(rpcErr, 'Could not reserve withdrawal balance');
+    }
+
+    const estimatedFeeKobo = paystackService.estimateTransferFeeKobo(amountKobo);
+
+    // 2. Persist payout tracking row BEFORE calling Paystack
+    const { data: payoutRow, error: insertErr } = await supabaseAdmin
+      .from('payout_requests')
+      .insert({
+        user_id: params.userId,
+        wallet_id: debitTx.wallet_id,
+        reference,
+        paystack_recipient_code: recipientCode,
+        amount_kobo: amountKobo,
+        transfer_fee_kobo: estimatedFeeKobo,
+        bank_code: bankCode,
+        bank_name: bankName,
+        account_number: accountNumber,
+        account_name: accountName,
+        status: 'RESERVED',
+        debit_ledger_tx_id: debitTx.id,
       })
       .select('*')
       .single();
 
-    if (txErr || !tx) {
-      throw new AppError('Failed to record withdrawal ledger debit', 500, 'LEDGER_DEBIT_FAILED');
+    if (insertErr || !payoutRow) {
+      await this.reverseWithdrawal({
+        originalReference: reference,
+        reason: 'Failed to create payout_requests tracking record',
+      }).catch((e) => logger.error({ e, reference }, 'CRITICAL: withdrawal rollback failed'));
+      throw new AppError('Could not prepare withdrawal request', 500, 'PAYOUT_RECORD_FAILED');
     }
 
-    const payout = await paystackService.initiateBankPayout({
-      accountName,
-      accountNumber: params.accountNumber,
-      bankCode: params.bankCode,
-      amountNgn: params.amountNgn,
-      reference: params.reference,
-      reason: 'Senddly Instant Wallet Payout',
-    });
+    // 3. Initiate Paystack Transfer
+    try {
+      const transfer = await paystackService.initiateTransfer({
+        recipientCode,
+        amountKobo,
+        reference,
+        reason: 'Senddly Wallet Payout',
+      });
 
-    return { transaction: tx, payout };
+      const mappedStatus = mapTransferStatus(transfer.status);
+      const { data: updatedPayout } = await supabaseAdmin
+        .from('payout_requests')
+        .update({
+          paystack_transfer_code: transfer.transferCode,
+          status: mappedStatus,
+          processed_at: mappedStatus === 'SUCCESS' ? new Date().toISOString() : null,
+        })
+        .eq('id', payoutRow.id)
+        .select('*')
+        .single();
+
+      return {
+        payoutRequest: updatedPayout ?? payoutRow,
+        transaction: debitTx,
+        idempotentReplay: false,
+      };
+    } catch (err) {
+      // Only auto-refund when Paystack explicitly rejected with 4xx (transfer never created)
+      if (isDefinitivePaystackRejection(err)) {
+        const reversalTx = await this.reverseWithdrawal({
+          originalReference: reference,
+          reason: 'Paystack rejected transfer initiation',
+        });
+
+        await supabaseAdmin
+          .from('payout_requests')
+          .update({
+            status: 'FAILED',
+            reversal_ledger_tx_id: reversalTx.id,
+            failure_reason: 'Transfer rejected by payment provider',
+          })
+          .eq('id', payoutRow.id);
+
+        logger.warn({ err, reference }, 'Paystack rejected payout; wallet refunded immediately');
+        throw new AppError(
+          'Bank withdrawal could not be processed. Your wallet balance has been restored.',
+          502,
+          'PAYSTACK_TRANSFER_REJECTED'
+        );
+      }
+
+      // Network timeout or 5xx: leave RESERVED/PROCESSING so webhook or verify reconciles safely
+      await supabaseAdmin
+        .from('payout_requests')
+        .update({
+          status: 'PROCESSING',
+          failure_reason: 'Awaiting provider confirmation after timeout',
+        })
+        .eq('id', payoutRow.id);
+
+      logger.error({ err, reference }, 'Ambiguous Paystack transfer error; awaiting reconciliation');
+      return {
+        payoutRequest: { ...payoutRow, status: 'PROCESSING' },
+        transaction: debitTx,
+        pendingReconciliation: true,
+        idempotentReplay: false,
+      };
+    }
   }
 }
 
