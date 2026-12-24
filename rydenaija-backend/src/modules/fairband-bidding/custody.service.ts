@@ -111,15 +111,11 @@ export class CustodyService {
       );
     }
 
-    if (
-      !delivery.is_pod &&
-      ['CARD', 'BANK_TRANSFER'].includes(delivery.payment_method) &&
-      delivery.payment_status !== 'PAID'
-    ) {
-      throw new AppError(
-        'Payment has not been confirmed yet. Tap "Make payment here" to collect payment.',
-        402,
-        'PAYMENT_REQUIRED'
+    if (!delivery.is_pod && delivery.payment_status !== 'PAID') {
+       throw new AppError(
+    'Payment has not been confirmed yet. Tap "Make payment here" to collect payment.',
+    402,
+    'PAYMENT_REQUIRED'
       );
     }
 

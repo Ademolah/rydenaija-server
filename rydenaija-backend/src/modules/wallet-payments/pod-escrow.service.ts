@@ -18,12 +18,18 @@ const ACTIVE_CHECKOUT_STATUSES = [
 const ALREADY_HANDLED_PAYMENT_STATUSES = new Set([
   'SUCCESS',
   'OVERPAID',
+  'UNDERPAID',
   'REFUND_PENDING',
   'REFUND_PROCESSING',
   'REFUNDED',
 ]);
 
 const CHECKOUT_REUSE_WINDOW_MS = 15 * 60 * 1000;
+
+function isLockContentionError(err: unknown): boolean {
+  const name = (err as { name?: string } | null)?.name;
+  return name === 'ExecutionError' || name === 'ResourceLockedError';
+}
 
 function getCallbackUrl(): string {
   return process.env.PAYSTACK_CALLBACK_URL?.trim() || 'https://standard.paystack.co/close';
@@ -56,7 +62,51 @@ export class PodEscrowService {
     actorRiderProfileId?: string | null;
     forceNew?: boolean;
   }) {
-    const lock = await redlock.acquire([`checkout:init:${params.deliveryId}`], 10_000);
+    // Fast unlocked pre-check so already-paid/unauthorized hits never contend on Redlock
+    const { data: preCheck, error: preErr } = await supabaseAdmin
+      .from('deliveries')
+      .select('id, sender_id, rider_id, status, payment_status, pod_settled')
+      .eq('id', params.deliveryId)
+      .single();
+
+    if (preErr || !preCheck) {
+      throw new AppError('Delivery not found', 404, 'DELIVERY_NOT_FOUND');
+    }
+
+    const preIsRider =
+      Boolean(params.actorRiderProfileId) && preCheck.rider_id === params.actorRiderProfileId;
+    if (!preIsRider && preCheck.sender_id !== params.actorUserId) {
+      throw new AppError(
+        'You are not authorized to collect payment for this delivery',
+        403,
+        'FORBIDDEN'
+      );
+    }
+
+    if (!ACTIVE_CHECKOUT_STATUSES.includes(preCheck.status)) {
+      throw new AppError(
+        `Cannot collect payment while delivery is ${preCheck.status}`,
+        409,
+        'INVALID_DELIVERY_STATE'
+      );
+    }
+
+    if (preCheck.payment_status === 'PAID' || preCheck.pod_settled) {
+      throw new AppError('This delivery has already been paid.', 409, 'ALREADY_PAID');
+    }
+
+    const lock = await redlock
+      .acquire([`checkout:init:${params.deliveryId}`], 15_000)
+      .catch((err) => {
+        if (isLockContentionError(err)) {
+          throw new AppError(
+            'Checkout session is already being prepared. Please wait a moment.',
+            503,
+            'CHECKOUT_BUSY'
+          );
+        }
+        throw err;
+      });
 
     try {
       const { data: delivery, error } = await supabaseAdmin
@@ -224,7 +274,57 @@ export class PodEscrowService {
     reference: string;
     verified: PaystackVerifyResult;
   }) {
-    const lock = await redlock.acquire([`pay:ref:${params.reference}`], 12_000);
+    let pendingRefund: Parameters<PodEscrowService['initiateRefund']>[0] | null = null;
+    let postLockEmit: (() => void) | null = null;
+    let resultPayload:
+      | { outcome: 'UNDERPAID_REFUND_QUEUED'; status: string; deliveryId: string | null }
+      | {
+          outcome: 'CANCELLED_REFUND_QUEUED' | 'DUPLICATE_REFUND_QUEUED';
+          status: string;
+          deliveryId: string;
+        }
+      | {
+          outcome: 'SETTLED';
+          status: string;
+          deliveryId: string;
+          paidAmountKobo: number;
+          overpaidRefundQueued: boolean;
+        }
+      | null = null;
+
+    const checkAlreadySettled = async () => {
+      const { data: latest } = await supabaseAdmin
+        .from('payment_transactions')
+        .select('status, delivery_id, paid_amount_kobo, expected_amount_kobo')
+        .eq('reference', params.reference)
+        .maybeSingle();
+
+      if (latest && ALREADY_HANDLED_PAYMENT_STATUSES.has(latest.status)) {
+        return {
+          outcome: 'ALREADY_SETTLED' as const,
+          status: latest.status,
+          deliveryId: latest.delivery_id,
+          paidAmountKobo: latest.paid_amount_kobo ?? latest.expected_amount_kobo,
+        };
+      }
+      return null;
+    };
+
+    let lock: Awaited<ReturnType<typeof redlock.acquire>>;
+    try {
+      lock = await redlock.acquire([`pay:ref:${params.reference}`], 15_000);
+    } catch (err) {
+      if (isLockContentionError(err)) {
+        const settled = await checkAlreadySettled();
+        if (settled) return settled;
+        throw new AppError(
+          'Payment verification is already in progress. Please retry shortly.',
+          503,
+          'PAYMENT_VERIFICATION_BUSY'
+        );
+      }
+      throw err;
+    }
 
     try {
       const { data: ptx } = await supabaseAdmin
@@ -257,7 +357,10 @@ export class PodEscrowService {
           .eq('id', ptx.id);
 
         return {
-          outcome: params.verified.status === 'pending' ? ('STILL_PENDING' as const) : ('NOT_PAID' as const),
+          outcome:
+            params.verified.status === 'pending'
+              ? ('STILL_PENDING' as const)
+              : ('NOT_PAID' as const),
           status: params.verified.status,
           deliveryId: ptx.delivery_id,
         };
@@ -270,7 +373,7 @@ export class PodEscrowService {
       const paidKobo = params.verified.amountKobo;
       const expectedKobo = Number(ptx.expected_amount_kobo);
 
-      // Edge Case 1: Underpayment — never mark delivered/paid, auto-queue full refund
+      // Edge Case 1: Underpayment — update state under lock, refund & emit after release
       if (paidKobo < expectedKobo) {
         await supabaseAdmin
           .from('payment_transactions')
@@ -284,176 +387,207 @@ export class PodEscrowService {
           })
           .eq('id', ptx.id);
 
-        await this.safeAutoRefund({
+        pendingRefund = {
           paymentTransactionId: ptx.id,
           deliveryId: ptx.delivery_id,
           paystackTransactionRef: params.reference,
           amountKobo: paidKobo,
           refundType: 'AUTO_UNDERPAYMENT',
           reason: `Underpayment received (₦${(paidKobo / 100).toFixed(2)} of ₦${(expectedKobo / 100).toFixed(2)})`,
-        });
+        };
 
         if (ptx.delivery_id) {
-          getIO().to(`delivery:${ptx.delivery_id}`).emit('delivery:payment_updated', {
-            deliveryId: ptx.delivery_id,
-            status: 'UNDERPAID',
-            refundQueued: true,
-          });
-        }
-
-        return {
-          outcome: 'UNDERPAID_REFUND_QUEUED' as const,
-          status: 'UNDERPAID',
-          deliveryId: ptx.delivery_id,
-        };
-      }
-
-      if (!ptx.delivery_id) {
-        return { outcome: 'NON_DELIVERY_TX' as const, status: 'SUCCESS' };
-      }
-
-      const deliveryLock = await redlock.acquire([`pod:lock:${ptx.delivery_id}`], 10_000);
-      try {
-        const { data: delivery, error: dErr } = await supabaseAdmin
-          .from('deliveries')
-          .select('*')
-          .eq('id', ptx.delivery_id)
-          .single();
-
-        if (dErr || !delivery) {
-          throw new AppError('Delivery not found for payment', 404, 'DELIVERY_NOT_FOUND');
-        }
-
-        // Edge Case 2: Duplicate charge or cancelled order — auto-refund in full
-        if (
-          delivery.payment_status === 'PAID' ||
-          delivery.pod_settled ||
-          delivery.status === 'CANCELLED'
-        ) {
-          const isCancelled = delivery.status === 'CANCELLED';
-          await supabaseAdmin
-            .from('payment_transactions')
-            .update({
-              status: 'REFUND_PENDING',
-              paid_amount_kobo: paidKobo,
-              paystack_transaction_id: params.verified.transactionId,
-              channel: params.verified.channel,
-              gateway_fee_kobo: params.verified.feesKobo,
-              paid_at: params.verified.paidAt ?? new Date().toISOString(),
-            })
-            .eq('id', ptx.id);
-
-          await this.safeAutoRefund({
-            paymentTransactionId: ptx.id,
-            deliveryId: delivery.id,
-            paystackTransactionRef: params.reference,
-            amountKobo: paidKobo,
-            refundType: isCancelled ? 'ORDER_CANCELLED' : 'AUTO_DUPLICATE',
-            reason: isCancelled
-              ? 'Payment arrived after order cancellation'
-              : 'Duplicate payment detected for already-paid delivery',
-          });
-
-          return {
-            outcome: isCancelled
-              ? ('CANCELLED_REFUND_QUEUED' as const)
-              : ('DUPLICATE_REFUND_QUEUED' as const),
-            status: 'REFUND_PENDING',
-            deliveryId: delivery.id,
+          const deliveryId = ptx.delivery_id;
+          postLockEmit = () => {
+            getIO().to(`delivery:${deliveryId}`).emit('delivery:payment_updated', {
+              deliveryId,
+              status: 'UNDERPAID',
+              refundQueued: true,
+            });
           };
         }
 
-        // Edge Case 3: Overpayment — settle order + auto-refund excess
-        const overpaidKobo = paidKobo - expectedKobo;
-        const now = params.verified.paidAt ?? new Date().toISOString();
-
-        await supabaseAdmin
-          .from('payment_transactions')
-          .update({
-            status: overpaidKobo > 0 ? 'OVERPAID' : 'SUCCESS',
-            paid_amount_kobo: paidKobo,
-            paystack_transaction_id: params.verified.transactionId,
-            channel: params.verified.channel,
-            gateway_fee_kobo: params.verified.feesKobo,
-            paid_at: now,
-          })
-          .eq('id', ptx.id);
-
-        if (delivery.is_pod && Number(ptx.item_amount_kobo) > 0) {
-          const itemNgn = Number((Number(ptx.item_amount_kobo) / 100).toFixed(2));
-          await ledgerService.creditWallet({
-            userId: delivery.sender_id,
-            amountNgn: itemNgn,
-            txType: 'POD_MERCHANT_ESCROW_CREDIT',
-            reference: `POD-MERCH:${delivery.id}:${ptx.reference}`,
-            deliveryId: delivery.id,
-            metadata: {
-              gatewayReference: ptx.reference,
-              channel: params.verified.channel,
-            },
-          });
-        }
-
-        const { error: updErr } = await supabaseAdmin
-          .from('deliveries')
-          .update({
-            payment_status: 'PAID',
-            paid_amount_kobo: expectedKobo,
-            payment_confirmed_at: now,
-            pod_settled: delivery.is_pod ? true : delivery.pod_settled,
-          })
-          .eq('id', delivery.id);
-
-        if (updErr) {
-          throw new AppError('Could not update delivery payment status', 500, 'DELIVERY_PAY_UPDATE_FAILED', updErr);
-        }
-
-        if (overpaidKobo > 0) {
-          await this.safeAutoRefund({
-            paymentTransactionId: ptx.id,
-            deliveryId: delivery.id,
-            paystackTransactionRef: params.reference,
-            amountKobo: overpaidKobo,
-            refundType: 'AUTO_OVERPAYMENT',
-            reason: `Overpayment excess refunded (₦${(overpaidKobo / 100).toFixed(2)})`,
-          });
-        }
-
-        // Security: NEVER broadcast dropoffPin to the shared delivery room.
-        getIO().to(`delivery:${delivery.id}`).emit('delivery:payment_confirmed', {
-          deliveryId: delivery.id,
-          paymentStatus: 'PAID',
-          amountNgn: Number((expectedKobo / 100).toFixed(2)),
-          channel: params.verified.channel,
-          overpaidRefundQueued: overpaidKobo > 0,
-        });
-
-        // Legacy event without PIN so existing listeners remain safe
-        if (delivery.is_pod) {
-          getIO().to(`delivery:${delivery.id}`).emit('pod:escrow:settled', {
-            deliveryId: delivery.id,
-            totalPaid: Number((expectedKobo / 100).toFixed(2)),
-          });
-          // Only the sender receives the PIN privately
-          getIO().to(`user:${delivery.sender_id}`).emit('pod:dropoff_pin:ready', {
-            deliveryId: delivery.id,
-            dropoffPin: delivery.dropoff_pin,
-          });
-        }
-
-        return {
-          outcome: 'SETTLED' as const,
-          status: 'PAID',
-          deliveryId: delivery.id,
-          paidAmountKobo: expectedKobo,
-          overpaidRefundQueued: overpaidKobo > 0,
+        resultPayload = {
+          outcome: 'UNDERPAID_REFUND_QUEUED',
+          status: 'UNDERPAID',
+          deliveryId: ptx.delivery_id,
         };
-      } finally {
-        await deliveryLock.release().catch(() => undefined);
+      } else if (!ptx.delivery_id) {
+        return { outcome: 'NON_DELIVERY_TX' as const, status: 'SUCCESS' };
+      } else {
+        let deliveryLock: Awaited<ReturnType<typeof redlock.acquire>>;
+        try {
+          deliveryLock = await redlock.acquire([`pod:lock:${ptx.delivery_id}`], 12_000);
+        } catch (err) {
+          if (isLockContentionError(err)) {
+            const settled = await checkAlreadySettled();
+            if (settled) return settled;
+            throw new AppError(
+              'Payment verification is already in progress. Please retry shortly.',
+              503,
+              'PAYMENT_VERIFICATION_BUSY'
+            );
+          }
+          throw err;
+        }
+
+        try {
+          const { data: delivery, error: dErr } = await supabaseAdmin
+            .from('deliveries')
+            .select('*')
+            .eq('id', ptx.delivery_id)
+            .single();
+
+          if (dErr || !delivery) {
+            throw new AppError('Delivery not found for payment', 404, 'DELIVERY_NOT_FOUND');
+          }
+
+          // Edge Case 2: Duplicate charge or cancelled order — auto-refund after lock release
+          if (
+            delivery.payment_status === 'PAID' ||
+            delivery.pod_settled ||
+            delivery.status === 'CANCELLED'
+          ) {
+            const isCancelled = delivery.status === 'CANCELLED';
+            await supabaseAdmin
+              .from('payment_transactions')
+              .update({
+                status: 'REFUND_PENDING',
+                paid_amount_kobo: paidKobo,
+                paystack_transaction_id: params.verified.transactionId,
+                channel: params.verified.channel,
+                gateway_fee_kobo: params.verified.feesKobo,
+                paid_at: params.verified.paidAt ?? new Date().toISOString(),
+              })
+              .eq('id', ptx.id);
+
+            pendingRefund = {
+              paymentTransactionId: ptx.id,
+              deliveryId: delivery.id,
+              paystackTransactionRef: params.reference,
+              amountKobo: paidKobo,
+              refundType: isCancelled ? 'ORDER_CANCELLED' : 'AUTO_DUPLICATE',
+              reason: isCancelled
+                ? 'Payment arrived after order cancellation'
+                : 'Duplicate payment detected for already-paid delivery',
+            };
+
+            resultPayload = {
+              outcome: isCancelled ? 'CANCELLED_REFUND_QUEUED' : 'DUPLICATE_REFUND_QUEUED',
+              status: 'REFUND_PENDING',
+              deliveryId: delivery.id,
+            };
+          } else {
+            // Edge Case 3: Settled (or overpaid) — commit under lock, emit & refund excess after release
+            const overpaidKobo = paidKobo - expectedKobo;
+            const now = params.verified.paidAt ?? new Date().toISOString();
+
+            await supabaseAdmin
+              .from('payment_transactions')
+              .update({
+                status: overpaidKobo > 0 ? 'OVERPAID' : 'SUCCESS',
+                paid_amount_kobo: paidKobo,
+                paystack_transaction_id: params.verified.transactionId,
+                channel: params.verified.channel,
+                gateway_fee_kobo: params.verified.feesKobo,
+                paid_at: now,
+              })
+              .eq('id', ptx.id);
+
+            if (delivery.is_pod && Number(ptx.item_amount_kobo) > 0) {
+              const itemNgn = Number((Number(ptx.item_amount_kobo) / 100).toFixed(2));
+              await ledgerService.creditWallet({
+                userId: delivery.sender_id,
+                amountNgn: itemNgn,
+                txType: 'POD_MERCHANT_ESCROW_CREDIT',
+                reference: `POD-MERCH:${delivery.id}:${ptx.reference}`,
+                deliveryId: delivery.id,
+                metadata: {
+                  gatewayReference: ptx.reference,
+                  channel: params.verified.channel,
+                },
+              });
+            }
+
+            const { error: updErr } = await supabaseAdmin
+              .from('deliveries')
+              .update({
+                payment_status: 'PAID',
+                paid_amount_kobo: expectedKobo,
+                payment_confirmed_at: now,
+                pod_settled: delivery.is_pod ? true : delivery.pod_settled,
+              })
+              .eq('id', delivery.id);
+
+            if (updErr) {
+              throw new AppError(
+                'Could not update delivery payment status',
+                500,
+                'DELIVERY_PAY_UPDATE_FAILED',
+                updErr
+              );
+            }
+
+            if (overpaidKobo > 0) {
+              pendingRefund = {
+                paymentTransactionId: ptx.id,
+                deliveryId: delivery.id,
+                paystackTransactionRef: params.reference,
+                amountKobo: overpaidKobo,
+                refundType: 'AUTO_OVERPAYMENT',
+                reason: `Overpayment excess refunded (₦${(overpaidKobo / 100).toFixed(2)})`,
+              };
+            }
+
+            const channel = params.verified.channel;
+            const amountNgn = Number((expectedKobo / 100).toFixed(2));
+            postLockEmit = () => {
+              // Security: NEVER broadcast dropoffPin to the shared delivery room.
+              getIO().to(`delivery:${delivery.id}`).emit('delivery:payment_confirmed', {
+                deliveryId: delivery.id,
+                paymentStatus: 'PAID',
+                amountNgn,
+                channel,
+                overpaidRefundQueued: overpaidKobo > 0,
+              });
+
+              if (delivery.is_pod) {
+                getIO().to(`delivery:${delivery.id}`).emit('pod:escrow:settled', {
+                  deliveryId: delivery.id,
+                  totalPaid: amountNgn,
+                });
+                getIO().to(`user:${delivery.sender_id}`).emit('pod:dropoff_pin:ready', {
+                  deliveryId: delivery.id,
+                  dropoffPin: delivery.dropoff_pin,
+                });
+              }
+            };
+
+            resultPayload = {
+              outcome: 'SETTLED',
+              status: 'PAID',
+              deliveryId: delivery.id,
+              paidAmountKobo: expectedKobo,
+              overpaidRefundQueued: overpaidKobo > 0,
+            };
+          }
+        } finally {
+          await deliveryLock.release().catch(() => undefined);
+        }
       }
     } finally {
       await lock.release().catch(() => undefined);
     }
+
+    if (postLockEmit) {
+      postLockEmit();
+    }
+
+    if (pendingRefund) {
+      await this.safeAutoRefund(pendingRefund);
+    }
+
+    return resultPayload!;
   }
 
   /**
