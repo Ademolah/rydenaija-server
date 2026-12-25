@@ -90,7 +90,8 @@ const changeRequestSchema = z.object({
         firstName: z.string().trim().max(80).optional(),
         lastName: z.string().trim().max(80).optional(),
         vehicleClass: z.enum(['BIKE', 'MINI_VAN', 'TRUCK']).optional(),
-        plateNumber: z.string().trim().max(20).optional(),
+        bikeType: z.enum(['MOTORCYCLE', 'BICYCLE']).nullable().optional(),
+        plateNumber: z.string().trim().max(20).nullable().optional(),
         makeModel: z.string().trim().max(100).optional(),
         cityCode: z.string().trim().max(10).optional(),
       })

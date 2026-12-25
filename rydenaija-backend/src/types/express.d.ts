@@ -1,5 +1,7 @@
 export type UserRole = 'SENDER' | 'MERCHANT' | 'RIDER' | 'FLEET_OWNER' | 'ADMIN';
 export type VehicleClass = 'BIKE' | 'MINI_VAN' | 'TRUCK';
+export type BikeType = 'MOTORCYCLE' | 'BICYCLE';
+export type VehicleFuelType = 'PMS' | 'CNG' | 'EV' | 'PEDAL';
 
 export interface AuthenticatedUser {
   id: string;
@@ -20,7 +22,10 @@ export interface AuthenticatedUser {
   rider_kyc_status?: string;
   vehicle_id?: string;
   vehicle_class?: VehicleClass;
-  plate_number?: string;
+  bike_type?: BikeType | null;
+  vehicle_fuel_type?: VehicleFuelType;
+  plate_number?: string | null;
+  fleet_tag?: string | null;
   vehicle_make_model?: string;
 }
 

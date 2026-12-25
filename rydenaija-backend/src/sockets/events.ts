@@ -1,4 +1,9 @@
-import type { AuthenticatedUser } from '../types/express.js';
+import type {
+  AuthenticatedUser,
+  BikeType,
+  VehicleClass,
+  VehicleFuelType,
+} from '../types/express.js';
 
 export interface CourierLocationPayload {
   cityCode: 'LOS' | 'ABV' | 'PHC';
@@ -6,7 +11,9 @@ export interface CourierLocationPayload {
   lng: number;
   heading?: number;
   speedKmh?: number;
-  vehicleClass: 'BIKE' | 'MINI_VAN' | 'TRUCK';
+  vehicleClass: VehicleClass;
+  bikeType?: BikeType | null;
+  fuelType?: VehicleFuelType;
   activeDeliveryId?: string;
 }
 
@@ -43,12 +50,22 @@ export interface ServerToClientEvents {
     ttlMs?: number;
     serverTime?: string;
     senderOfferFee?: number;
+    vehicleClass?: VehicleClass;
+    bikeType?: BikeType | null;
+    vehicleFuelType?: string | null;
+    plateNumber?: string | null;
+    fleetTag?: string | null;
+    vehicleMakeModel?: string;
   }) => void;
   'delivery:assigned': (payload: {
     deliveryId: string;
     riderId: string;
     agreedDeliveryFee: number;
     pickupPin?: string;
+    vehicleClass?: VehicleClass;
+    bikeType?: BikeType | null;
+    plateNumber?: string | null;
+    fleetTag?: string | null;
   }) => void;
   'delivery:status_changed': (payload: {
     deliveryId: string;

@@ -16,6 +16,17 @@ const router = Router();
 
 const normalizePhoneKey = (phone: string) => phone.replace(/\D/g, '').slice(-10);
 
+const optionalTrimmedString = (max: number) =>
+  z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+    z.string().trim().max(max).optional().nullable()
+  );
+
+const optionalIsoDate = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+  z.string().date().optional().nullable()
+);
+
 const bootstrapSchema = z.object({
   body: z
     .object({
@@ -61,7 +72,6 @@ const riderOnboardingSchema = z.object({
   body: z
     .object({
       nin: z.string().trim().regex(/^\d{11}$/, 'NIN must be 11 digits').optional(),
-      // Replace lines 64-70 (and adjust guarantor1Name/guarantor1Phone right above line 69):
       licenseNumber: z.string().trim().min(8).max(40).optional(),
       lasdriCardNumber: z.string().trim().max(40).optional(),
       lassraId: z.string().trim().max(40).optional(),
@@ -75,27 +85,95 @@ const riderOnboardingSchema = z.object({
         ),
       guarantor2Name: z.string().trim().min(3).max(150).optional(),
       guarantor2Phone: z.string().trim().min(10).max(20).optional(),
-      vehicle: z.object({
-        vehicleClass: z.enum(['BIKE', 'MINI_VAN', 'TRUCK']),
-        plateNumber: z.string().trim().min(5).max(20),
-        makeModel: z.string().trim().min(2).max(100),
-        fuelType: z.enum(['PMS', 'CNG', 'EV']).default('PMS'),
-        boxCapacityLiters: z.number().int().min(20).max(10000).default(55),
-        roadworthinessExpiry: z.string().date(),
-        insuranceExpiry: z.string().date(),
-      }),
+      vehicle: z
+        .object({
+          vehicleClass: z.enum(['BIKE', 'MINI_VAN', 'TRUCK']),
+          bikeType: z.enum(['MOTORCYCLE', 'BICYCLE']).optional().nullable(),
+          plateNumber: optionalTrimmedString(20),
+          makeModel: z.string().trim().min(2).max(100),
+          fuelType: z.enum(['PMS', 'CNG', 'EV', 'PEDAL']).optional(),
+          boxCapacityLiters: z.number().int().min(10).max(10000).optional(),
+          roadworthinessExpiry: optionalIsoDate,
+          insuranceExpiry: optionalIsoDate,
+        })
+        .superRefine((v, ctx) => {
+          if (v.vehicleClass !== 'BIKE' && v.bikeType) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'bikeType is only valid when vehicleClass is BIKE.',
+              path: ['bikeType'],
+            });
+          }
+
+          const isBicycle = v.vehicleClass === 'BIKE' && v.bikeType === 'BICYCLE';
+
+          if (isBicycle) {
+            if (v.fuelType && v.fuelType !== 'PEDAL' && v.fuelType !== 'EV') {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: 'Bicycles must use PEDAL or EV power type.',
+                path: ['fuelType'],
+              });
+            }
+            if (v.boxCapacityLiters !== undefined && v.boxCapacityLiters > 120) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: 'Bicycle bag or carrier capacity must be between 10 and 120 liters.',
+                path: ['boxCapacityLiters'],
+              });
+            }
+            return;
+          }
+
+          // Motorized vehicles (Motorcycle, Mini Van, Truck)
+          if (v.fuelType === 'PEDAL') {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'PEDAL is only valid for bicycles.',
+              path: ['fuelType'],
+            });
+          }
+          if (!v.plateNumber || v.plateNumber.length < 5) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'Enter a valid vehicle plate number (5–20 characters).',
+              path: ['plateNumber'],
+            });
+          }
+          if (v.boxCapacityLiters !== undefined && v.boxCapacityLiters < 20) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'Cargo capacity must be at least 20 liters for motorized vehicles.',
+              path: ['boxCapacityLiters'],
+            });
+          }
+          if (!v.roadworthinessExpiry) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'Roadworthiness expiry date is required.',
+              path: ['roadworthinessExpiry'],
+            });
+          }
+          if (!v.insuranceExpiry) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'Insurance expiry date is required.',
+              path: ['insuranceExpiry'],
+            });
+          }
+        }),
     })
     .superRefine((body, ctx) => {
       if (
-      body.guarantor2Phone &&
-      normalizePhoneKey(body.guarantor1Phone) === normalizePhoneKey(body.guarantor2Phone)
-    ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'Guarantor phone numbers must be different.',
-        path: ['guarantor2Phone'],
-      });
-    }
+        body.guarantor2Phone &&
+        normalizePhoneKey(body.guarantor1Phone) === normalizePhoneKey(body.guarantor2Phone)
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Guarantor phone numbers must be different.',
+          path: ['guarantor2Phone'],
+        });
+      }
     }),
 });
 

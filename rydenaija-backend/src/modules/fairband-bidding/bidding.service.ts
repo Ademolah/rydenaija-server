@@ -18,7 +18,30 @@ import { batchingService } from '../geo-dispatch/batching.service.js';
 import { geoService } from '../geo-dispatch/geo.service.js';
 import { getIO } from '../../sockets/index.js';
 
-const BID_TTL_MS = 20_000; // Change to 45_000 or 60_000 if 15s feels too short
+const BID_TTL_MS = 20_000;
+
+export const MAX_PEDAL_DISTANCE_KM = 5;
+export const MAX_EBIKE_DISTANCE_KM = 8;
+const PEDAL_PICKUP_RADIUS_M = 3000;
+const EBIKE_PICKUP_RADIUS_M = 4500;
+const STANDARD_PICKUP_RADIUS_M = 6000;
+
+export function getBicycleDispatchEligibility(params: {
+  vehicleClass: VehicleClass;
+  distanceKm: number;
+  packageCategory: PackageCategory;
+}): { allowPedal: boolean; allowEBike: boolean } {
+  if (params.vehicleClass !== 'BIKE') {
+    return { allowPedal: false, allowEBike: false };
+  }
+  if (params.packageCategory === 'FRAGILE_CAKE_ELECTRONICS') {
+    return { allowPedal: false, allowEBike: false };
+  }
+  return {
+    allowPedal: params.distanceKm <= MAX_PEDAL_DISTANCE_KM,
+    allowEBike: params.distanceKm <= MAX_EBIKE_DISTANCE_KM,
+  };
+}
 
 export class BiddingService {
   async createDeliveryOrder(params: {
@@ -100,13 +123,22 @@ export class BiddingService {
       throw new AppError('Failed to create delivery order', 500, 'DELIVERY_CREATE_FAILED', error);
     }
 
-    // Broadcast to nearby online riders via Socket.io + Push Notification
+    const eligibility = getBicycleDispatchEligibility({
+      vehicleClass: params.vehicleClass,
+      distanceKm: params.distanceKm,
+      packageCategory: params.packageCategory,
+    });
+
     const nearbyCouriers = await geoService.findNearbyActiveCouriers({
       cityCode: params.cityCode,
       vehicleClass: params.vehicleClass,
       lat: params.pickupLat,
       lng: params.pickupLng,
-      radiusMeters: 6000,
+      radiusMeters: STANDARD_PICKUP_RADIUS_M,
+      includePedalBicycles: eligibility.allowPedal,
+      includeEBikes: eligibility.allowEBike,
+      pedalRadiusMeters: PEDAL_PICKUP_RADIUS_M,
+      eBikeRadiusMeters: EBIKE_PICKUP_RADIUS_M,
     });
 
     if (nearbyCouriers.length > 0) {
@@ -147,7 +179,8 @@ export class BiddingService {
   }
 
   /**
-   * Submits a 15-second binding counter-offer from an approved courier.
+   * Submits a binding counter-offer from an approved courier.
+   * Enforces bicycle distance & fragile-cargo eligibility server-side.
    */
   async submitRiderBid(params: {
     deliveryId: string;
@@ -179,6 +212,44 @@ export class BiddingService {
         400,
         'BID_OUTSIDE_FAIRBAND'
       );
+    }
+
+    const { data: vehicle } = await supabaseAdmin
+      .from('fleet_vehicles')
+      .select('id, vehicle_class, bike_type, fuel_type, plate_number, fleet_tag, make_model')
+      .eq('rider_id', params.riderProfileId)
+      .eq('is_active', true)
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (!vehicle) {
+      throw new AppError('No active verified vehicle found on your account', 409, 'NO_ACTIVE_VEHICLE');
+    }
+
+    const isBicycle =
+      vehicle.vehicle_class === 'BIKE' && vehicle.bike_type === 'BICYCLE';
+
+    if (isBicycle) {
+      const eligibility = getBicycleDispatchEligibility({
+        vehicleClass: delivery.vehicle_class_requested as VehicleClass,
+        distanceKm: Number(delivery.distance_km),
+        packageCategory: delivery.package_category as PackageCategory,
+      });
+      const allowed =
+        vehicle.fuel_type === 'EV' ? eligibility.allowEBike : eligibility.allowPedal;
+
+      if (!allowed) {
+        const capKm =
+          vehicle.fuel_type === 'EV' ? MAX_EBIKE_DISTANCE_KM : MAX_PEDAL_DISTANCE_KM;
+        throw new AppError(
+          delivery.package_category === 'FRAGILE_CAKE_ELECTRONICS'
+            ? 'Fragile orders require a motorized bike or van.'
+            : `This delivery exceeds the ${capKm} km bicycle limit.`,
+          403,
+          'BICYCLE_ORDER_INELIGIBLE'
+        );
+      }
     }
 
     await batchingService.assertRiderCapacity(
@@ -217,6 +288,12 @@ export class BiddingService {
       .single();
 
     const riderUser = riderSummary?.users as unknown as { full_name?: string } | undefined;
+    const resolvedBikeType =
+      vehicle.vehicle_class === 'BIKE'
+        ? vehicle.bike_type === 'BICYCLE'
+          ? 'BICYCLE'
+          : 'MOTORCYCLE'
+        : null;
 
     getIO().to(`user:${delivery.sender_id}`).emit('delivery:bid:received', {
       bidId: bid.id,
@@ -230,12 +307,19 @@ export class BiddingService {
       ttlMs: BID_TTL_MS,
       serverTime,
       senderOfferFee: Number(delivery.sender_offer_fee),
+      vehicleClass: vehicle.vehicle_class as VehicleClass,
+      bikeType: resolvedBikeType,
+      vehicleFuelType: vehicle.fuel_type,
+      plateNumber: vehicle.plate_number ?? null,
+      fleetTag: vehicle.fleet_tag ?? null,
+      vehicleMakeModel: vehicle.make_model,
     });
 
+    const vehicleHint = isBicycle ? ' · Bicycle' : '';
     void sendPushNotification({
       userId: delivery.sender_id,
       title: 'Rider offer received',
-      body: `${riderUser?.full_name ?? 'A rider'} offered ₦${Number(bid.offered_fee).toLocaleString('en-NG')} (${bid.eta_minutes} min away)`,
+      body: `${riderUser?.full_name ?? 'A rider'} offered ₦${Number(bid.offered_fee).toLocaleString('en-NG')} (${bid.eta_minutes} min away${vehicleHint})`,
       data: { deliveryId: delivery.id, type: 'BID_RECEIVED' },
     });
 
@@ -285,7 +369,7 @@ export class BiddingService {
 
       const { data: vehicle } = await supabaseAdmin
         .from('fleet_vehicles')
-        .select('id')
+        .select('id, vehicle_class, bike_type, plate_number, fleet_tag')
         .eq('rider_id', bid.rider_id)
         .eq('is_active', true)
         .limit(1)
@@ -352,6 +436,15 @@ export class BiddingService {
         riderId: bid.rider_id,
         agreedDeliveryFee: Number(bid.offered_fee),
         pickupPin: updatedDelivery.pickup_pin,
+        vehicleClass: vehicle.vehicle_class as VehicleClass,
+        bikeType:
+          vehicle.vehicle_class === 'BIKE'
+            ? vehicle.bike_type === 'BICYCLE'
+              ? 'BICYCLE'
+              : 'MOTORCYCLE'
+            : null,
+        plateNumber: vehicle.plate_number ?? null,
+        fleetTag: vehicle.fleet_tag ?? null,
       });
 
       return updatedDelivery;
@@ -361,114 +454,111 @@ export class BiddingService {
   }
 
   /**
- * Cancels a delivery before pickup under a Redis Redlock distributed lock.
- */
-async cancelDelivery(params: {
-  deliveryId: string;
-  senderId: string;
-  reason?: string;
-}) {
-  const lock = await redlock.acquire([`delivery:lock:${params.deliveryId}`], 10_000);
+   * Cancels a delivery before pickup under a Redis Redlock distributed lock.
+   */
+  async cancelDelivery(params: {
+    deliveryId: string;
+    senderId: string;
+    reason?: string;
+  }) {
+    const lock = await redlock.acquire([`delivery:lock:${params.deliveryId}`], 10_000);
 
-  try {
-    const { data: delivery, error } = await supabaseAdmin
-      .from('deliveries')
-      .select('id, tracking_code, sender_id, rider_id, status')
-      .eq('id', params.deliveryId)
-      .single();
+    try {
+      const { data: delivery, error } = await supabaseAdmin
+        .from('deliveries')
+        .select('id, tracking_code, sender_id, rider_id, status')
+        .eq('id', params.deliveryId)
+        .single();
 
-    if (error || !delivery || delivery.sender_id !== params.senderId) {
-      throw new AppError('Delivery not found or unauthorized', 404, 'DELIVERY_NOT_FOUND');
-    }
+      if (error || !delivery || delivery.sender_id !== params.senderId) {
+        throw new AppError('Delivery not found or unauthorized', 404, 'DELIVERY_NOT_FOUND');
+      }
 
-    if (delivery.status === 'CANCELLED') {
-      throw new AppError('This delivery has already been cancelled', 409, 'ALREADY_CANCELLED');
-    }
+      if (delivery.status === 'CANCELLED') {
+        throw new AppError('This delivery has already been cancelled', 409, 'ALREADY_CANCELLED');
+      }
 
-    const cancellableStatuses = new Set(['FAIRBAND_OPEN', 'ASSIGNED']);
-    if (!cancellableStatuses.has(delivery.status)) {
-      throw new AppError(
-        'Deliveries cannot be cancelled once the rider has arrived or picked up the parcel',
-        409,
-        'CANCELLATION_NOT_ALLOWED'
-      );
-    }
+      const cancellableStatuses = new Set(['FAIRBAND_OPEN', 'ASSIGNED']);
+      if (!cancellableStatuses.has(delivery.status)) {
+        throw new AppError(
+          'Deliveries cannot be cancelled once the rider has arrived or picked up the parcel',
+          409,
+          'CANCELLATION_NOT_ALLOWED'
+        );
+      }
 
-    // Collect pending bidders before rejecting them so we can notify their phones
-    const { data: pendingBids } = await supabaseAdmin
-      .from('delivery_bids')
-      .select('rider_id')
-      .eq('delivery_id', params.deliveryId)
-      .eq('status', 'PENDING');
-
-    const riderIdsToNotify = new Set<string>();
-    if (delivery.rider_id) riderIdsToNotify.add(delivery.rider_id);
-    for (const bid of pendingBids ?? []) {
-      if (bid.rider_id) riderIdsToNotify.add(bid.rider_id);
-    }
-
-    const now = new Date().toISOString();
-    const cleanReason = params.reason?.trim() || null;
-
-    const { data: updatedDelivery, error: updateError } = await supabaseAdmin
-      .from('deliveries')
-      .update({
-        status: 'CANCELLED',
-        cancellation_reason: cleanReason,
-        cancelled_by: params.senderId,
-        updated_at: now,
-      })
-      .eq('id', params.deliveryId)
-      .select('*')
-      .single();
-
-    if (updateError || !updatedDelivery) {
-      throw new AppError('Failed to cancel delivery', 500, 'CANCEL_FAILED', updateError);
-    }
-
-    if ((pendingBids ?? []).length > 0) {
-      await supabaseAdmin
+      const { data: pendingBids } = await supabaseAdmin
         .from('delivery_bids')
-        .update({ status: 'REJECTED' })
+        .select('rider_id')
         .eq('delivery_id', params.deliveryId)
         .eq('status', 'PENDING');
-    }
 
-    if (riderIdsToNotify.size > 0) {
-      const { data: riders } = await supabaseAdmin
-        .from('rider_profiles')
-        .select('user_id')
-        .in('id', Array.from(riderIdsToNotify));
-
-      const io = getIO();
-      const wasAssigned = delivery.status === 'ASSIGNED';
-
-      for (const r of riders ?? []) {
-        io.to(`user:${r.user_id}`).emit('delivery:cancelled', {
-          deliveryId: updatedDelivery.id,
-          trackingCode: updatedDelivery.tracking_code,
-          cancelledBy: params.senderId,
-          reason: cleanReason,
-        });
-
-        void sendPushNotification({
-          userId: r.user_id,
-          title: wasAssigned ? 'Assigned delivery cancelled' : 'Delivery request cancelled',
-          body: cleanReason
-            ? `Order ${updatedDelivery.tracking_code} was cancelled: ${cleanReason}`
-            : `Order ${updatedDelivery.tracking_code} was cancelled by the sender.`,
-          data: { deliveryId: updatedDelivery.id, type: 'DELIVERY_CANCELLED' },
-        });
+      const riderIdsToNotify = new Set<string>();
+      if (delivery.rider_id) riderIdsToNotify.add(delivery.rider_id);
+      for (const bid of pendingBids ?? []) {
+        if (bid.rider_id) riderIdsToNotify.add(bid.rider_id);
       }
+
+      const now = new Date().toISOString();
+      const cleanReason = params.reason?.trim() || null;
+
+      const { data: updatedDelivery, error: updateError } = await supabaseAdmin
+        .from('deliveries')
+        .update({
+          status: 'CANCELLED',
+          cancellation_reason: cleanReason,
+          cancelled_by: params.senderId,
+          updated_at: now,
+        })
+        .eq('id', params.deliveryId)
+        .select('*')
+        .single();
+
+      if (updateError || !updatedDelivery) {
+        throw new AppError('Failed to cancel delivery', 500, 'CANCEL_FAILED', updateError);
+      }
+
+      if ((pendingBids ?? []).length > 0) {
+        await supabaseAdmin
+          .from('delivery_bids')
+          .update({ status: 'REJECTED' })
+          .eq('delivery_id', params.deliveryId)
+          .eq('status', 'PENDING');
+      }
+
+      if (riderIdsToNotify.size > 0) {
+        const { data: riders } = await supabaseAdmin
+          .from('rider_profiles')
+          .select('user_id')
+          .in('id', Array.from(riderIdsToNotify));
+
+        const io = getIO();
+        const wasAssigned = delivery.status === 'ASSIGNED';
+
+        for (const r of riders ?? []) {
+          io.to(`user:${r.user_id}`).emit('delivery:cancelled', {
+            deliveryId: updatedDelivery.id,
+            trackingCode: updatedDelivery.tracking_code,
+            cancelledBy: params.senderId,
+            reason: cleanReason,
+          });
+
+          void sendPushNotification({
+            userId: r.user_id,
+            title: wasAssigned ? 'Assigned delivery cancelled' : 'Delivery request cancelled',
+            body: cleanReason
+              ? `Order ${updatedDelivery.tracking_code} was cancelled: ${cleanReason}`
+              : `Order ${updatedDelivery.tracking_code} was cancelled by the sender.`,
+            data: { deliveryId: updatedDelivery.id, type: 'DELIVERY_CANCELLED' },
+          });
+        }
+      }
+
+      return updatedDelivery;
+    } finally {
+      await lock.release().catch(() => undefined);
     }
-
-    return updatedDelivery;
-  } finally {
-    await lock.release().catch(() => undefined);
   }
-}
-
-
 }
 
 export const biddingService = new BiddingService();

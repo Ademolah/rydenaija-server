@@ -2,7 +2,11 @@ import { supabaseAdmin } from '../../config/supabase.js';
 import { logger } from '../../config/logger.js';
 import { AppError } from '../../utils/AppError.js';
 import type { Json } from '../../types/database.types.js';
-import type { AuthenticatedUser, VehicleClass } from '../../types/express.js';
+import type {
+  AuthenticatedUser,
+  BikeType,
+  VehicleClass,
+} from '../../types/express.js';
 
 export type NavAppPreference = 'GOOGLE_MAPS' | 'WAZE' | 'APPLE_MAPS';
 
@@ -62,6 +66,15 @@ const RETAINED_DATA_NOTICE =
 function normalizeVehicleClass(val: string | null | undefined): VehicleClass {
   if (val === 'MINI_VAN' || val === 'TRUCK') return val;
   return 'BIKE';
+}
+
+function normalizeBikeType(
+  val: string | null | undefined,
+  vehicleClass: VehicleClass
+): BikeType | null {
+  if (vehicleClass !== 'BIKE') return null;
+  if (val === 'BICYCLE') return 'BICYCLE';
+  return 'MOTORCYCLE';
 }
 
 function normalizeNavApp(val: string | null | undefined): NavAppPreference {
@@ -144,7 +157,7 @@ export class SettingsService {
         ? supabaseAdmin
             .from('fleet_vehicles')
             .select(
-              'id, vehicle_class, plate_number, make_model, fuel_type, box_capacity_liters, roadworthiness_expiry, insurance_expiry, is_box_inspected'
+              'id, vehicle_class, bike_type, plate_number, fleet_tag, make_model, fuel_type, box_capacity_liters, roadworthiness_expiry, insurance_expiry, is_box_inspected'
             )
             .eq('rider_id', user.rider_profile_id)
             .eq('is_active', true)
@@ -159,16 +172,37 @@ export class SettingsService {
         .in('status', ['OPEN', 'IN_REVIEW'])
         .order('created_at', { ascending: false })
         .limit(5),
-      this.getDeletionEligibility(user),
+      this.getDeletionEligibility(user).catch((err) => {
+        logger.warn(
+          { err, userId: user.id },
+          'Deletion eligibility unavailable during settings snapshot'
+        );
+        return { canDelete: false, blockers: [] } satisfies DeletionEligibility;
+      }),
     ]);
 
     if (settingsRes.error) {
       logger.warn({ err: settingsRes.error, userId: user.id }, 'Failed to read user_settings');
     }
+    if (walletRes.error) {
+      logger.warn({ err: walletRes.error, userId: user.id }, 'Failed to read wallets');
+    }
     if (universalBankRes.error) {
       logger.warn(
         { err: universalBankRes.error, userId: user.id },
         'Failed to read user_payout_accounts'
+      );
+    }
+    if (riderRes.error) {
+      logger.warn({ err: riderRes.error, userId: user.id }, 'Failed to read rider_profiles');
+    }
+    if (vehicleRes.error) {
+      logger.warn({ err: vehicleRes.error, userId: user.id }, 'Failed to read fleet_vehicles');
+    }
+    if (openReqRes.error) {
+      logger.warn(
+        { err: openReqRes.error, userId: user.id },
+        'Failed to read profile_change_requests'
       );
     }
 
@@ -211,6 +245,25 @@ export class SettingsService {
         }
       : null;
 
+    const vehicle = vehicleRes.data
+      ? (() => {
+          const vehicleClass = normalizeVehicleClass(vehicleRes.data.vehicle_class);
+          return {
+            id: vehicleRes.data.id,
+            vehicleClass,
+            bikeType: normalizeBikeType(vehicleRes.data.bike_type, vehicleClass),
+            plateNumber: vehicleRes.data.plate_number ?? null,
+            fleetTag: vehicleRes.data.fleet_tag ?? null,
+            makeModel: vehicleRes.data.make_model,
+            fuelType: vehicleRes.data.fuel_type,
+            boxCapacityLiters: vehicleRes.data.box_capacity_liters,
+            roadworthinessExpiry: vehicleRes.data.roadworthiness_expiry ?? null,
+            insuranceExpiry: vehicleRes.data.insurance_expiry ?? null,
+            isBoxInspected: vehicleRes.data.is_box_inspected,
+          };
+        })()
+      : null;
+
     const rider = riderData
       ? {
           id: riderData.id,
@@ -226,19 +279,7 @@ export class SettingsService {
             hasLasdri: Boolean(riderData.lasdri_card_number),
             hasLassra: Boolean(riderData.lassra_id),
           },
-          vehicle: vehicleRes.data
-            ? {
-                id: vehicleRes.data.id,
-                vehicleClass: normalizeVehicleClass(vehicleRes.data.vehicle_class),
-                plateNumber: vehicleRes.data.plate_number,
-                makeModel: vehicleRes.data.make_model,
-                fuelType: vehicleRes.data.fuel_type,
-                boxCapacityLiters: vehicleRes.data.box_capacity_liters,
-                roadworthinessExpiry: vehicleRes.data.roadworthiness_expiry,
-                insuranceExpiry: vehicleRes.data.insurance_expiry,
-                isBoxInspected: vehicleRes.data.is_box_inspected,
-              }
-            : null,
+          vehicle,
         }
       : null;
 
@@ -259,7 +300,7 @@ export class SettingsService {
         phoneNumber: user.phone_number,
         email: user.email,
         role: user.role,
-        kycTier: user.kyc_tier,
+        kycTier: user.kyc_tier === 2 ? 2 : 1,
         bvnVerified: Boolean(user.bvn_verified),
         cacNumber: user.cac_number ?? null,
         profilePhotoUrl: user.profile_photo_url ?? null,
@@ -396,7 +437,7 @@ export class SettingsService {
     params: {
       requestType: ChangeRequestType;
       reason: string;
-      requestedDetails?: Record<string, string | number | boolean | null>;
+      requestedDetails?: Record<string, string | number | boolean | null | undefined>;
     }
   ) {
     const { data: existing, error: dupErr } = await supabaseAdmin
@@ -424,6 +465,10 @@ export class SettingsService {
       );
     }
 
+    const sanitizedDetails = Object.fromEntries(
+      Object.entries(params.requestedDetails ?? {}).filter(([, v]) => v !== undefined)
+    ) as Record<string, string | number | boolean | null>;
+
     const { data: created, error } = await supabaseAdmin
       .from('profile_change_requests')
       .insert({
@@ -431,7 +476,7 @@ export class SettingsService {
         request_type: params.requestType,
         status: 'OPEN',
         reason: params.reason.trim(),
-        requested_details: (params.requestedDetails ?? {}) as NonNullable<Json>,
+        requested_details: sanitizedDetails as NonNullable<Json>,
       })
       .select('id, request_type, status, reason, requested_details, created_at')
       .single();

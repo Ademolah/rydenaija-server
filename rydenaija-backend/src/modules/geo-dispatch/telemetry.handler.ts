@@ -1,6 +1,11 @@
 import type { Socket } from 'socket.io';
 import { z } from 'zod';
-import { geoService } from './geo.service.js';
+import {
+  geoService,
+  type BikeType,
+  type VehicleClass,
+  type VehicleFuelType,
+} from './geo.service.js';
 import { supabaseAdmin } from '../../config/supabase.js';
 import { redis } from '../../config/redis.js';
 import { logger } from '../../config/logger.js';
@@ -14,6 +19,13 @@ import type {
 } from '../../sockets/events.js';
 
 const APPROACHING_RADIUS_METERS = 500;
+const VEHICLE_SPEC_CACHE_TTL_SEC = 300;
+
+interface CachedVehicleSpec {
+  vehicleClass: VehicleClass;
+  bikeType: BikeType | null;
+  fuelType: VehicleFuelType;
+}
 
 const locationSchema = z.object({
   cityCode: z.enum(['LOS', 'ABV', 'PHC']),
@@ -22,8 +34,54 @@ const locationSchema = z.object({
   heading: z.number().min(0).max(360).optional(),
   speedKmh: z.number().min(0).max(200).optional(),
   vehicleClass: z.enum(['BIKE', 'MINI_VAN', 'TRUCK']),
+  bikeType: z.enum(['MOTORCYCLE', 'BICYCLE']).optional().nullable(),
+  fuelType: z.enum(['PMS', 'CNG', 'EV', 'PEDAL']).optional(),
   activeDeliveryId: z.string().uuid().optional(),
 });
+
+async function getAuthoritativeVehicleSpec(
+  riderProfileId: string,
+  fallbackClass: VehicleClass
+): Promise<CachedVehicleSpec> {
+  const cacheKey = `courier:vehicle:${riderProfileId}`;
+  try {
+    const cached = await redis.get(cacheKey);
+    if (cached) {
+      return JSON.parse(cached) as CachedVehicleSpec;
+    }
+  } catch {
+    // Fall through to DB lookup
+  }
+
+  const { data: vehicle } = await supabaseAdmin
+    .from('fleet_vehicles')
+    .select('vehicle_class, bike_type, fuel_type')
+    .eq('rider_id', riderProfileId)
+    .eq('is_active', true)
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  const vehicleClass = (vehicle?.vehicle_class ?? fallbackClass) as VehicleClass;
+  const spec: CachedVehicleSpec = {
+    vehicleClass,
+    bikeType:
+      vehicleClass === 'BIKE'
+        ? vehicle?.bike_type === 'BICYCLE'
+          ? 'BICYCLE'
+          : 'MOTORCYCLE'
+        : null,
+    fuelType: (vehicle?.fuel_type ?? 'PMS') as VehicleFuelType,
+  };
+
+  if (vehicle) {
+    await redis
+      .set(cacheKey, JSON.stringify(spec), 'EX', VEHICLE_SPEC_CACHE_TTL_SEC)
+      .catch(() => undefined);
+  }
+
+  return spec;
+}
 
 function haversineMeters(
   lat1: number,
@@ -58,7 +116,6 @@ function toValidPoint(lat: unknown, lng: unknown): { lat: number; lng: number } 
 function parsePoint(raw: unknown): { lat: number; lng: number } | null {
   if (!raw) return null;
 
-  // PostgREST / GeoJSON object: { type: 'Point', coordinates: [lng, lat] }
   if (typeof raw === 'object') {
     const obj = raw as {
       coordinates?: unknown;
@@ -76,7 +133,6 @@ function parsePoint(raw: unknown): { lat: number; lng: number } | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
 
-  // JSON-encoded GeoJSON string
   if (trimmed.startsWith('{')) {
     try {
       return parsePoint(JSON.parse(trimmed));
@@ -85,7 +141,6 @@ function parsePoint(raw: unknown): { lat: number; lng: number } | null {
     }
   }
 
-  // WKT format: "POINT(lng lat)" or "SRID=4326;POINT ZM(lng lat ...)"
   const wktMatch = trimmed.match(
     /POINT\s*(?:ZM|Z|M)?\s*\(\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)/i
   );
@@ -93,7 +148,6 @@ function parsePoint(raw: unknown): { lat: number; lng: number } | null {
     return toValidPoint(wktMatch[2], wktMatch[1]);
   }
 
-  // PostGIS EWKB / ISO WKB hex string returned by Supabase PostgREST
   if (
     /^[0-9a-fA-F]+$/.test(trimmed) &&
     trimmed.length >= 42 &&
@@ -150,7 +204,6 @@ async function checkAndNotifyApproaching(
   const distance = haversineMeters(riderLat, riderLng, dropoff.lat, dropoff.lng);
   if (distance > APPROACHING_RADIUS_METERS) return;
 
-  // Atomic lock so concurrent GPS pings never send duplicate alerts
   const locked = await redis.set(dedupeKey, '1', 'EX', 3600, 'NX');
   if (locked !== 'OK') return;
 
@@ -183,12 +236,19 @@ export const registerTelemetryHandlers = (
     const payload = parsed.data;
 
     try {
+      const spec = await getAuthoritativeVehicleSpec(
+        user.rider_profile_id,
+        payload.vehicleClass
+      );
+
       await geoService.updateCourierLocation({
         riderProfileId: user.rider_profile_id,
         cityCode: payload.cityCode,
         lat: payload.lat,
         lng: payload.lng,
-        vehicleClass: payload.vehicleClass,
+        vehicleClass: spec.vehicleClass,
+        bikeType: spec.bikeType,
+        fuelType: spec.fuelType,
         heading: payload.heading,
       });
 

@@ -311,51 +311,57 @@ export type Database = {
       }
       fleet_vehicles: {
         Row: {
+          bike_type: string | null
           box_capacity_liters: number
           created_at: string
           fleet_owner_id: string | null
+          fleet_tag: string | null
           fuel_type: string
           id: string
-          insurance_expiry: string
+          insurance_expiry: string | null
           is_active: boolean
           is_box_inspected: boolean
           make_model: string
-          plate_number: string
+          plate_number: string | null
           rider_id: string | null
-          roadworthiness_expiry: string
+          roadworthiness_expiry: string | null
           updated_at: string
           vehicle_class: string
         }
         ComputedFields: never
         Insert: {
+          bike_type?: string | null
           box_capacity_liters?: number
           created_at?: string
           fleet_owner_id?: string | null
+          fleet_tag?: string | null
           fuel_type?: string
           id?: string
-          insurance_expiry: string
+          insurance_expiry?: string | null
           is_active?: boolean
           is_box_inspected?: boolean
           make_model: string
-          plate_number: string
+          plate_number?: string | null
           rider_id?: string | null
-          roadworthiness_expiry: string
+          roadworthiness_expiry?: string | null
           updated_at?: string
           vehicle_class: string
         }
         Update: {
+          bike_type?: string | null
           box_capacity_liters?: number
           created_at?: string
           fleet_owner_id?: string | null
+          fleet_tag?: string | null
           fuel_type?: string
           id?: string
-          insurance_expiry?: string
+          insurance_expiry?: string | null
           is_active?: boolean
           is_box_inspected?: boolean
           make_model?: string
-          plate_number?: string
+          plate_number?: string | null
           rider_id?: string | null
-          roadworthiness_expiry?: string
+          roadworthiness_expiry?: string | null
           updated_at?: string
           vehicle_class?: string
         }

@@ -178,7 +178,6 @@ export class AuthService {
     const canUpgradeToMerchant =
       Boolean(params.isBusiness) && (userRow.role === 'SENDER' || userRow.role === 'MERCHANT');
 
-    // Already verified with the same NIN: avoid spending a repeat Dojah lookup
     if (userRow.kyc_tier === 2 && userRow.nin_hash === ninDigest) {
       if (canUpgradeToMerchant && userRow.role === 'SENDER') {
         const { data: promoted, error: promoteErr } = await supabaseAdmin
@@ -241,8 +240,8 @@ export class AuthService {
   }
 
   /**
-   * Submits Dispatch Rider KYC (NIN + FRSC License + LASDRI/LASSRA + 2 Guarantors + Vehicle).
-   * Reuses users.nin_hash if the rider already completed Step 1 NIN verification.
+   * Submits Dispatch Rider KYC (NIN + Guarantor + Vehicle or Bicycle).
+   * Bicycles skip plate_number, roadworthiness_expiry, and insurance_expiry and receive an auto-generated fleet_tag (CYC-XXXX).
    */
   async submitRiderKyc(params: {
     userId: string;
@@ -256,12 +255,13 @@ export class AuthService {
     guarantor2Phone?: string;
     vehicle: {
       vehicleClass: 'BIKE' | 'MINI_VAN' | 'TRUCK';
-      plateNumber: string;
+      bikeType?: 'MOTORCYCLE' | 'BICYCLE' | null;
+      plateNumber?: string | null;
       makeModel: string;
-      fuelType: 'PMS' | 'CNG' | 'EV';
-      boxCapacityLiters: number;
-      roadworthinessExpiry: string;
-      insuranceExpiry: string;
+      fuelType?: 'PMS' | 'CNG' | 'EV' | 'PEDAL';
+      boxCapacityLiters?: number;
+      roadworthinessExpiry?: string | null;
+      insuranceExpiry?: string | null;
     };
   }) {
     const { data: userRow, error: userErr } = await supabaseAdmin
@@ -314,7 +314,6 @@ export class AuthService {
           );
         }
 
-        // Persist NIN immediately so downstream license/plate errors don't force a repeat Dojah lookup
         const { error: userUpdateErr } = await supabaseAdmin
           .from('users')
           .update({
@@ -347,7 +346,46 @@ export class AuthService {
 
     await assertNinNotLinkedElsewhere(ninDigest, params.userId);
 
-    
+    const isBike = params.vehicle.vehicleClass === 'BIKE';
+    const bikeType: 'MOTORCYCLE' | 'BICYCLE' | null = isBike
+      ? (params.vehicle.bikeType ?? 'MOTORCYCLE')
+      : null;
+    const isBicycle = isBike && bikeType === 'BICYCLE';
+
+    const fuelType: 'PMS' | 'CNG' | 'EV' | 'PEDAL' = isBicycle
+      ? params.vehicle.fuelType === 'EV'
+        ? 'EV'
+        : 'PEDAL'
+      : params.vehicle.fuelType && params.vehicle.fuelType !== 'PEDAL'
+        ? params.vehicle.fuelType
+        : 'PMS';
+
+    const defaultCapacity = isBicycle
+      ? 30
+      : params.vehicle.vehicleClass === 'TRUCK'
+        ? 3500
+        : params.vehicle.vehicleClass === 'MINI_VAN'
+          ? 800
+          : 55;
+    const boxCapacityLiters = params.vehicle.boxCapacityLiters ?? defaultCapacity;
+
+    const plateNumber = isBicycle
+      ? null
+      : params.vehicle.plateNumber?.trim().toUpperCase() || null;
+    const roadworthinessExpiry = isBicycle
+      ? null
+      : params.vehicle.roadworthinessExpiry?.trim() || null;
+    const insuranceExpiry = isBicycle
+      ? null
+      : params.vehicle.insuranceExpiry?.trim() || null;
+
+    if (!isBicycle && (!plateNumber || !roadworthinessExpiry || !insuranceExpiry)) {
+      throw new AppError(
+        'Plate number, roadworthiness expiry, and insurance expiry are required for motorized vehicles.',
+        400,
+        'VEHICLE_DOCS_REQUIRED'
+      );
+    }
 
     const { data: riderProfile, error: riderErr } = await supabaseAdmin
       .from('rider_profiles')
@@ -363,7 +401,7 @@ export class AuthService {
           guarantor_1_phone: params.guarantor1Phone.trim(),
           guarantor_2_name: params.guarantor2Name?.trim() || null,
           guarantor_2_phone: params.guarantor2Phone?.trim() || null,
-                  },
+        },
         { onConflict: 'user_id' }
       )
       .select('*')
@@ -392,28 +430,31 @@ export class AuthService {
       .insert({
         rider_id: riderProfile.id,
         vehicle_class: params.vehicle.vehicleClass,
-        plate_number: params.vehicle.plateNumber.trim().toUpperCase(),
+        bike_type: bikeType,
+        plate_number: plateNumber,
         make_model: params.vehicle.makeModel.trim(),
-        fuel_type: params.vehicle.fuelType,
-        box_capacity_liters: params.vehicle.boxCapacityLiters,
-        roadworthiness_expiry: params.vehicle.roadworthinessExpiry,
-        insurance_expiry: params.vehicle.insuranceExpiry,
+        fuel_type: fuelType,
+        box_capacity_liters: boxCapacityLiters,
+        roadworthiness_expiry: roadworthinessExpiry,
+        insurance_expiry: insuranceExpiry,
       })
       .select('*')
       .single();
 
     if (vehErr || !vehicle) {
       if (isUniqueViolation(vehErr)) {
+        const errText = `${(vehErr as { message?: string }).message ?? ''} ${(vehErr as { details?: string }).details ?? ''}`.toLowerCase();
         throw new AppError(
-          'This plate number is already registered on Senddly.',
+          errText.includes('fleet_tag')
+            ? 'Could not assign a unique cycle tag. Please try again.'
+            : 'This plate number is already registered on Senddly.',
           409,
-          'DUPLICATE_PLATE_NUMBER'
+          errText.includes('fleet_tag') ? 'DUPLICATE_FLEET_TAG' : 'DUPLICATE_PLATE_NUMBER'
         );
       }
       throw new AppError('Failed to register dispatch vehicle', 500, 'VEHICLE_SAVE_FAILED', vehErr);
     }
 
-    // Ensure role/tier stays aligned when reusing an existing users.nin_hash
     if (!preserveRole && userRow.role !== 'RIDER') {
       const { error: roleUpdateErr } = await supabaseAdmin
         .from('users')

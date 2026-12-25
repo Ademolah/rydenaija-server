@@ -50,7 +50,10 @@ export const requireAuth = async (
     let riderKycStatus: string | undefined;
     let vehicleId: string | undefined;
     let vehicleClass: VehicleClass | undefined;
-    let plateNumber: string | undefined;
+    let bikeType: 'MOTORCYCLE' | 'BICYCLE' | null | undefined;
+    let vehicleFuelType: 'PMS' | 'CNG' | 'EV' | 'PEDAL' | undefined;
+    let plateNumber: string | null | undefined;
+    let fleetTag: string | null | undefined;
     let vehicleMakeModel: string | undefined;
 
     if (profile.role === 'RIDER') {
@@ -66,7 +69,7 @@ export const requireAuth = async (
       if (rider?.id) {
         const { data: vehicle } = await supabaseAdmin
           .from('fleet_vehicles')
-          .select('id, vehicle_class, plate_number, make_model')
+          .select('id, vehicle_class, bike_type, fuel_type, plate_number, fleet_tag, make_model')
           .eq('rider_id', rider.id)
           .eq('is_active', true)
           .order('updated_at', { ascending: false })
@@ -76,7 +79,15 @@ export const requireAuth = async (
         if (vehicle && VALID_VEHICLE_CLASSES.has(vehicle.vehicle_class)) {
           vehicleId = vehicle.id;
           vehicleClass = vehicle.vehicle_class as VehicleClass;
-          plateNumber = vehicle.plate_number;
+          bikeType =
+            vehicle.vehicle_class === 'BIKE'
+              ? vehicle.bike_type === 'BICYCLE'
+                ? 'BICYCLE'
+                : 'MOTORCYCLE'
+              : null;
+          vehicleFuelType = vehicle.fuel_type as 'PMS' | 'CNG' | 'EV' | 'PEDAL';
+          plateNumber = vehicle.plate_number ?? null;
+          fleetTag = vehicle.fleet_tag ?? null;
           vehicleMakeModel = vehicle.make_model;
         }
       }
@@ -102,7 +113,10 @@ export const requireAuth = async (
       rider_kyc_status: riderKycStatus,
       vehicle_id: vehicleId,
       vehicle_class: vehicleClass,
+      bike_type: bikeType,
+      vehicle_fuel_type: vehicleFuelType,
       plate_number: plateNumber,
+      fleet_tag: fleetTag,
       vehicle_make_model: vehicleMakeModel,
     };
 
