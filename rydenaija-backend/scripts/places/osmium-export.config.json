@@ -1,0 +1,38 @@
+{
+  "attributes": {
+    "type": false,
+    "id": false,
+    "version": false,
+    "changeset": false,
+    "timestamp": false,
+    "uid": false,
+    "user": false,
+    "way_nodes": false
+  },
+  "format_options": {},
+  "exclude_tags": [],
+  "include_tags": [
+    "name",
+    "name:en",
+    "highway",
+    "place",
+    "landuse",
+    "residential",
+    "public_transport",
+    "amenity",
+    "shop",
+    "healthcare",
+    "office",
+    "tourism",
+    "aeroway",
+    "railway",
+    "building",
+    "addr:housenumber",
+    "addr:street",
+    "addr:suburb",
+    "addr:district",
+    "addr:city",
+    "addr:county",
+    "is_in"
+  ]
+}
