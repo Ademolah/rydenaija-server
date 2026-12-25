@@ -12,6 +12,7 @@ import biddingRoutes from './modules/fairband-bidding/bidding.routes.js';
 import walletRoutes from './modules/wallet-payments/wallet.routes.js';
 import fleetRoutes from './modules/fleet-portal/fleet.routes.js';
 import safetyRoutes from './modules/safety-comms/safety.routes.js';
+import settingsRoutes from './modules/settings/settings.routes.js';
 import { handlePaystackWebhook } from './modules/wallet-payments/webhook.controller.js';
 
 export const createApp = () => {
@@ -58,6 +59,7 @@ export const createApp = () => {
   app.use('/api/v1/wallet', walletRoutes);
   app.use('/api/v1/fleet', fleetRoutes);
   app.use('/api/v1/safety', safetyRoutes);
+  app.use('/api/v1/settings', settingsRoutes);
 
   // 404 Handler
   app.use((req: Request, _res: Response, next: NextFunction) => {

@@ -28,12 +28,18 @@ export const requireAuth = async (
 
     const { data: profile, error: profileError } = await supabaseAdmin
       .from('users')
-      .select('id, phone_number, email, first_name, last_name, full_name, role, kyc_tier, is_active')
+      .select(
+        'id, phone_number, email, first_name, last_name, full_name, role, kyc_tier, is_active, bvn_verified, cac_number, profile_photo_url, created_at, deleted_at'
+      )
       .eq('id', authData.user.id)
       .single();
 
     if (profileError || !profile) {
       throw new AppError('User profile not initialized', 403, 'PROFILE_NOT_FOUND');
+    }
+
+    if (profile.deleted_at) {
+      throw new AppError('This account has been deleted.', 403, 'ACCOUNT_DELETED');
     }
 
     if (!profile.is_active) {
@@ -87,6 +93,11 @@ export const requireAuth = async (
       role: profile.role as UserRole,
       kyc_tier: profile.kyc_tier === 2 ? 2 : 1,
       is_active: profile.is_active,
+      bvn_verified: profile.bvn_verified,
+      cac_number: profile.cac_number,
+      profile_photo_url: profile.profile_photo_url,
+      created_at: profile.created_at,
+      deleted_at: profile.deleted_at,
       rider_profile_id: riderProfileId,
       rider_kyc_status: riderKycStatus,
       vehicle_id: vehicleId,

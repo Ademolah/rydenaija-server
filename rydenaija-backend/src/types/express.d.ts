@@ -11,6 +11,11 @@ export interface AuthenticatedUser {
   role: UserRole;
   kyc_tier: 1 | 2;
   is_active: boolean;
+  bvn_verified?: boolean;
+  cac_number?: string | null;
+  profile_photo_url?: string | null;
+  created_at?: string;
+  deleted_at?: string | null;
   rider_profile_id?: string;
   rider_kyc_status?: string;
   vehicle_id?: string;

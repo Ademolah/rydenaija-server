@@ -42,9 +42,7 @@ router.get('/summary', requireAuth, async (req, res, next) => {
         .eq('user_id', req.user!.id)
         .order('created_at', { ascending: false })
         .limit(20),
-      req.user!.rider_profile_id
-        ? ledgerService.getSavedBankAccount(req.user!.rider_profile_id)
-        : Promise.resolve(null),
+      ledgerService.getSavedBankAccountForUser(req.user!.id, req.user!.rider_profile_id),
     ]);
 
     res.json({
@@ -116,10 +114,10 @@ const saveBankSchema = z.object({
 
 router.get('/bank-account', requireAuth, async (req, res, next) => {
   try {
-    if (!req.user!.rider_profile_id) {
-      throw new AppError('Only registered riders can view payout accounts', 403, 'RIDER_ONLY');
-    }
-    const account = await ledgerService.getSavedBankAccount(req.user!.rider_profile_id);
+    const account = await ledgerService.getSavedBankAccountForUser(
+      req.user!.id,
+      req.user!.rider_profile_id
+    );
     res.json({ status: 'success', data: account });
   } catch (err) {
     next(err);
@@ -133,11 +131,8 @@ router.post(
   validateRequest(saveBankSchema),
   async (req, res, next) => {
     try {
-      if (!req.user!.rider_profile_id) {
-        throw new AppError('Complete rider onboarding before adding a payout bank account', 403, 'RIDER_ONLY');
-      }
-
-      const saved = await ledgerService.saveRiderBankAccount({
+      const saved = await ledgerService.saveBankAccount({
+        userId: req.user!.id,
         riderProfileId: req.user!.rider_profile_id,
         legalName: req.user!.full_name,
         accountNumber: req.body.accountNumber,
@@ -151,6 +146,18 @@ router.post(
     }
   }
 );
+
+router.delete('/bank-account', requireAuth, financialActionLimiter, async (req, res, next) => {
+  try {
+    const result = await ledgerService.removeBankAccount(
+      req.user!.id,
+      req.user!.rider_profile_id
+    );
+    res.json({ status: 'success', data: result });
+  } catch (err) {
+    next(err);
+  }
+});
 
 // Initialize or reuse in-app Paystack checkout session for a delivery
 const initCheckoutSchema = z.object({

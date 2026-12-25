@@ -14,6 +14,45 @@ export type Database = {
   }
   public: {
     Tables: {
+      account_deletion_logs: {
+        Row: {
+          created_at: string
+          id: string
+          reason: string | null
+          retained_notice_version: string
+          role: string
+          source: string
+          user_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          id?: string
+          reason?: string | null
+          retained_notice_version?: string
+          role: string
+          source?: string
+          user_id: string
+        }
+        Update: {
+          created_at?: string
+          id?: string
+          reason?: string | null
+          retained_notice_version?: string
+          role?: string
+          source?: string
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "account_deletion_logs_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: false
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       daily_commission_trackers: {
         Row: {
           cap_reached: boolean | null
@@ -703,6 +742,54 @@ export type Database = {
           },
         ]
       }
+      profile_change_requests: {
+        Row: {
+          admin_note: string | null
+          created_at: string
+          id: string
+          reason: string
+          request_type: string
+          requested_details: NonNullable<Json>
+          resolved_at: string | null
+          status: string
+          updated_at: string
+          user_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          admin_note?: string | null
+          created_at?: string
+          id?: string
+          reason: string
+          request_type: string
+          requested_details?: NonNullable<Json>
+          resolved_at?: string | null
+          status?: string
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          admin_note?: string | null
+          created_at?: string
+          id?: string
+          reason?: string
+          request_type?: string
+          requested_details?: NonNullable<Json>
+          resolved_at?: string | null
+          status?: string
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "profile_change_requests_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: false
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       rider_profiles: {
         Row: {
           created_at: string
@@ -808,11 +895,110 @@ export type Database = {
           },
         ]
       }
+      user_payout_accounts: {
+        Row: {
+          account_name: string
+          account_number: string
+          bank_code: string
+          bank_name: string | null
+          created_at: string
+          name_match: string
+          recipient_code: string
+          updated_at: string
+          user_id: string
+          verified_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          account_name: string
+          account_number: string
+          bank_code: string
+          bank_name?: string | null
+          created_at?: string
+          name_match?: string
+          recipient_code: string
+          updated_at?: string
+          user_id: string
+          verified_at?: string
+        }
+        Update: {
+          account_name?: string
+          account_number?: string
+          bank_code?: string
+          bank_name?: string | null
+          created_at?: string
+          name_match?: string
+          recipient_code?: string
+          updated_at?: string
+          user_id?: string
+          verified_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "user_payout_accounts_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: true
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      user_settings: {
+        Row: {
+          created_at: string
+          default_vehicle_class: string
+          notify_bidding_offers: boolean
+          notify_marketing: boolean
+          notify_order_updates: boolean
+          notify_payments: boolean
+          preferred_nav_app: string
+          push_enabled: boolean
+          updated_at: string
+          user_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          default_vehicle_class?: string
+          notify_bidding_offers?: boolean
+          notify_marketing?: boolean
+          notify_order_updates?: boolean
+          notify_payments?: boolean
+          preferred_nav_app?: string
+          push_enabled?: boolean
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          created_at?: string
+          default_vehicle_class?: string
+          notify_bidding_offers?: boolean
+          notify_marketing?: boolean
+          notify_order_updates?: boolean
+          notify_payments?: boolean
+          preferred_nav_app?: string
+          push_enabled?: boolean
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "user_settings_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: true
+            referencedRelation: "users"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       users: {
         Row: {
           bvn_verified: boolean
           cac_number: string | null
           created_at: string
+          deleted_at: string | null
+          deletion_reason: string | null
+          deletion_requested_at: string | null
           email: string | null
           expo_push_token: string | null
           first_name: string
@@ -832,6 +1018,9 @@ export type Database = {
           bvn_verified?: boolean
           cac_number?: string | null
           created_at?: string
+          deleted_at?: string | null
+          deletion_reason?: string | null
+          deletion_requested_at?: string | null
           email?: string | null
           expo_push_token?: string | null
           first_name: string
@@ -850,6 +1039,9 @@ export type Database = {
           bvn_verified?: boolean
           cac_number?: string | null
           created_at?: string
+          deleted_at?: string | null
+          deletion_reason?: string | null
+          deletion_requested_at?: string | null
           email?: string | null
           expo_push_token?: string | null
           first_name?: string

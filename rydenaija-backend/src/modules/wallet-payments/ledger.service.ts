@@ -21,6 +21,16 @@ export type LedgerTxType =
   | 'REVERSAL_DEBIT'
   | 'CHARGEBACK_RESERVE_DEBIT';
 
+export interface SavedBankAccountDto {
+  accountNumber: string;
+  accountLast4: string;
+  bankCode: string;
+  bankName: string | null;
+  accountName: string | null;
+  nameMatch: string;
+  verifiedAt: string | null;
+}
+
 function mapRpcError(err: { message?: string } | null, fallback: string): AppError {
   const msg = err?.message ?? '';
   if (msg.includes('INVALID_AMOUNT')) {
@@ -110,9 +120,47 @@ export class LedgerService {
   }
 
   /**
-   * Reads the rider's saved payout bank account (never exposes raw recipient tokens).
+   * Reads a user's saved payout bank account from user_payout_accounts, falling back
+   * to rider_profiles for legacy rider rows (never exposes raw recipient tokens).
    */
-  async getSavedBankAccount(riderProfileId: string) {
+  async getSavedBankAccountForUser(
+    userId: string,
+    riderProfileId?: string | null
+  ): Promise<SavedBankAccountDto | null> {
+    const { data: universal, error: universalErr } = await supabaseAdmin
+      .from('user_payout_accounts')
+      .select('account_number, bank_code, bank_name, account_name, name_match, verified_at')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (universalErr) {
+      logger.warn({ err: universalErr, userId }, 'Failed to read user_payout_accounts');
+    }
+
+    if (universal?.account_number && universal.bank_code) {
+      return {
+        accountNumber: universal.account_number,
+        accountLast4: universal.account_number.slice(-4),
+        bankCode: universal.bank_code,
+        bankName: universal.bank_name,
+        accountName: universal.account_name,
+        nameMatch: universal.name_match ?? 'MISMATCH_REVIEW',
+        verifiedAt: universal.verified_at,
+      };
+    }
+
+    if (riderProfileId) {
+      return this.getSavedBankAccount(riderProfileId);
+    }
+
+    return null;
+  }
+
+  /**
+   * Reads the rider's saved payout bank account from rider_profiles
+   * (never exposes raw recipient tokens). Kept for backward compatibility.
+   */
+  async getSavedBankAccount(riderProfileId: string): Promise<SavedBankAccountDto | null> {
     const { data, error } = await supabaseAdmin
       .from('rider_profiles')
       .select(
@@ -137,8 +185,101 @@ export class LedgerService {
   }
 
   /**
-   * Verifies a NUBAN account, compares it to the rider's NIN legal name,
-   * creates a reusable Paystack transfer recipient, and saves it on rider_profiles.
+   * Verifies a NUBAN account, compares it to the user's legal name, creates a reusable
+   * Paystack transfer recipient, persists it on user_payout_accounts, and mirrors it
+   * onto rider_profiles when the user has a rider profile.
+   */
+  async saveBankAccount(params: {
+    userId: string;
+    riderProfileId?: string | null;
+    legalName: string;
+    accountNumber: string;
+    bankCode: string;
+    bankName?: string;
+  }): Promise<SavedBankAccountDto> {
+    const accountNumber = params.accountNumber.trim();
+    const bankCode = params.bankCode.trim();
+
+    if (!/^\d{10}$/.test(accountNumber) || !bankCode) {
+      throw new AppError(
+        'Provide a valid 10-digit NUBAN account number and bank code.',
+        400,
+        'INVALID_BANK_ACCOUNT'
+      );
+    }
+
+    const banks = await paystackService.listNigerianBanks();
+    const matchedBank = banks.find((b) => b.code === bankCode);
+    const resolvedBankName = matchedBank?.name ?? params.bankName?.trim() ?? 'Nigerian Bank';
+
+    const accountName = await paystackService.resolveBankAccount(accountNumber, bankCode);
+    const nameMatch = computeNameMatchStatus(params.legalName, accountName);
+
+    const recipientCode = await paystackService.createTransferRecipient({
+      accountName,
+      accountNumber,
+      bankCode,
+    });
+
+    const now = new Date().toISOString();
+
+    const { error: upsertErr } = await supabaseAdmin
+      .from('user_payout_accounts')
+      .upsert(
+        {
+          user_id: params.userId,
+          account_number: accountNumber,
+          bank_code: bankCode,
+          bank_name: resolvedBankName,
+          account_name: accountName,
+          recipient_code: recipientCode,
+          name_match: nameMatch,
+          verified_at: now,
+          updated_at: now,
+        },
+        { onConflict: 'user_id' }
+      );
+
+    if (upsertErr) {
+      throw new AppError('Could not save verified bank account', 500, 'BANK_SAVE_FAILED', upsertErr);
+    }
+
+    if (params.riderProfileId) {
+      const { error: mirrorErr } = await supabaseAdmin
+        .from('rider_profiles')
+        .update({
+          payout_account_number: accountNumber,
+          payout_bank_code: bankCode,
+          payout_bank_name: resolvedBankName,
+          payout_account_name: accountName,
+          payout_recipient_code: recipientCode,
+          payout_name_match: nameMatch,
+          payout_account_verified_at: now,
+          payout_updated_at: now,
+        })
+        .eq('id', params.riderProfileId);
+
+      if (mirrorErr) {
+        logger.error(
+          { err: mirrorErr, userId: params.userId, riderProfileId: params.riderProfileId },
+          'Failed to mirror payout bank account onto rider_profiles'
+        );
+      }
+    }
+
+    return {
+      accountNumber,
+      accountLast4: accountNumber.slice(-4),
+      bankCode,
+      bankName: resolvedBankName,
+      accountName,
+      nameMatch,
+      verifiedAt: now,
+    };
+  }
+
+  /**
+   * Wrapper kept for backward compatibility with rider-only callers.
    */
   async saveRiderBankAccount(params: {
     riderProfileId: string;
@@ -147,52 +288,64 @@ export class LedgerService {
     bankCode: string;
     bankName?: string;
   }) {
-    const banks = await paystackService.listNigerianBanks();
-    const matchedBank = banks.find((b) => b.code === params.bankCode.trim());
-    const resolvedBankName = matchedBank?.name ?? params.bankName?.trim() ?? 'Nigerian Bank';
-
-    const accountName = await paystackService.resolveBankAccount(
-      params.accountNumber,
-      params.bankCode
-    );
-
-    const nameMatch = computeNameMatchStatus(params.legalName, accountName);
-
-    const recipientCode = await paystackService.createTransferRecipient({
-      accountName,
-      accountNumber: params.accountNumber.trim(),
-      bankCode: params.bankCode.trim(),
-    });
-
-    const now = new Date().toISOString();
-
-    const { error } = await supabaseAdmin
+    const { data: riderRow, error } = await supabaseAdmin
       .from('rider_profiles')
-      .update({
-        payout_account_number: params.accountNumber.trim(),
-        payout_bank_code: params.bankCode.trim(),
-        payout_bank_name: resolvedBankName,
-        payout_account_name: accountName,
-        payout_recipient_code: recipientCode,
-        payout_name_match: nameMatch,
-        payout_account_verified_at: now,
-        payout_updated_at: now,
-      })
-      .eq('id', params.riderProfileId);
+      .select('user_id')
+      .eq('id', params.riderProfileId)
+      .single();
 
-    if (error) {
-      throw new AppError('Could not save verified bank account', 500, 'BANK_SAVE_FAILED', error);
+    if (error || !riderRow?.user_id) {
+      throw new AppError('Rider profile not found', 404, 'RIDER_NOT_FOUND', error);
     }
 
-    return {
-      accountNumber: params.accountNumber.trim(),
-      accountLast4: params.accountNumber.trim().slice(-4),
-      bankCode: params.bankCode.trim(),
-      bankName: resolvedBankName,
-      accountName,
-      nameMatch,
-      verifiedAt: now,
-    };
+    return this.saveBankAccount({
+      userId: riderRow.user_id,
+      riderProfileId: params.riderProfileId,
+      legalName: params.legalName,
+      accountNumber: params.accountNumber,
+      bankCode: params.bankCode,
+      bankName: params.bankName,
+    });
+  }
+
+  /**
+   * Removes a user's saved payout account from user_payout_accounts (and clears mirrored
+   * rider_profiles payout fields). Historical payout_requests retain their own snapshot.
+   */
+  async removeBankAccount(userId: string, riderProfileId?: string | null) {
+    const { error: delErr } = await supabaseAdmin
+      .from('user_payout_accounts')
+      .delete()
+      .eq('user_id', userId);
+
+    if (delErr) {
+      throw new AppError('Could not remove saved bank account', 500, 'BANK_REMOVE_FAILED', delErr);
+    }
+
+    if (riderProfileId) {
+      const { error: clearErr } = await supabaseAdmin
+        .from('rider_profiles')
+        .update({
+          payout_account_number: null,
+          payout_bank_code: null,
+          payout_bank_name: null,
+          payout_account_name: null,
+          payout_recipient_code: null,
+          payout_name_match: null,
+          payout_account_verified_at: null,
+          payout_updated_at: new Date().toISOString(),
+        })
+        .eq('id', riderProfileId);
+
+      if (clearErr) {
+        logger.error(
+          { err: clearErr, userId, riderProfileId },
+          'Failed to clear mirrored payout bank account on rider_profiles'
+        );
+      }
+    }
+
+    return { removed: true };
   }
 
   /**
@@ -234,24 +387,71 @@ export class LedgerService {
     let accountName = '';
     let recipientCode = '';
 
-    if (params.riderProfileId && (!accountNumber || !bankCode)) {
-      const { data: rp } = await supabaseAdmin
-        .from('rider_profiles')
-        .select(
-          'payout_account_number, payout_bank_code, payout_bank_name, payout_account_name, payout_recipient_code, payout_name_match'
-        )
-        .eq('id', params.riderProfileId)
-        .single();
+    if (!accountNumber || !bankCode) {
+      let savedRecord: {
+        accountNumber: string;
+        bankCode: string;
+        bankName: string | null;
+        accountName: string | null;
+        recipientCode: string;
+        nameMatch: string | null;
+      } | null = null;
 
-      if (!rp?.payout_recipient_code || !rp.payout_account_number || !rp.payout_bank_code) {
+      const { data: universal } = await supabaseAdmin
+        .from('user_payout_accounts')
+        .select(
+          'account_number, bank_code, bank_name, account_name, recipient_code, name_match'
+        )
+        .eq('user_id', params.userId)
+        .maybeSingle();
+
+      if (
+        universal?.recipient_code &&
+        universal.account_number &&
+        universal.bank_code
+      ) {
+        savedRecord = {
+          accountNumber: universal.account_number,
+          bankCode: universal.bank_code,
+          bankName: universal.bank_name,
+          accountName: universal.account_name,
+          recipientCode: universal.recipient_code,
+          nameMatch: universal.name_match,
+        };
+      } else if (params.riderProfileId) {
+        const { data: rp } = await supabaseAdmin
+          .from('rider_profiles')
+          .select(
+            'payout_account_number, payout_bank_code, payout_bank_name, payout_account_name, payout_recipient_code, payout_name_match'
+          )
+          .eq('id', params.riderProfileId)
+          .single();
+
+        if (
+          rp?.payout_recipient_code &&
+          rp.payout_account_number &&
+          rp.payout_bank_code
+        ) {
+          savedRecord = {
+            accountNumber: rp.payout_account_number,
+            bankCode: rp.payout_bank_code,
+            bankName: rp.payout_bank_name,
+            accountName: rp.payout_account_name,
+            recipientCode: rp.payout_recipient_code,
+            nameMatch: rp.payout_name_match,
+          };
+        }
+      }
+
+      if (!savedRecord) {
         throw new AppError(
-          'Add and verify your bank account in Earnings before withdrawing.',
+          'Add and verify your bank account before withdrawing.',
           400,
           'NO_BANK_ACCOUNT'
         );
       }
 
-      if (rp.payout_name_match === 'MISMATCH_REVIEW') {
+      if (params.riderProfileId && savedRecord.nameMatch === 'MISMATCH_REVIEW') {
         throw new AppError(
           'Your saved bank account name does not match your verified NIN name. Update it or contact Support.',
           403,
@@ -259,11 +459,11 @@ export class LedgerService {
         );
       }
 
-      bankCode = rp.payout_bank_code;
-      bankName = rp.payout_bank_name;
-      accountNumber = rp.payout_account_number;
-      accountName = rp.payout_account_name ?? params.legalName;
-      recipientCode = rp.payout_recipient_code;
+      bankCode = savedRecord.bankCode;
+      bankName = savedRecord.bankName;
+      accountNumber = savedRecord.accountNumber;
+      accountName = savedRecord.accountName ?? params.legalName;
+      recipientCode = savedRecord.recipientCode;
     } else {
       if (!/^\d{10}$/.test(accountNumber) || !bankCode) {
         throw new AppError(
