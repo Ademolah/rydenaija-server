@@ -8,8 +8,8 @@ import {
   detectCityCode,
   normalizeAddressQuery,
   type CityCode,
-} from '../../../scripts/places/places.utils.js';
-import { encodePlusCode } from '../../../scripts/places/plusCode.util.js';
+} from './places.util.js';
+import { encodePlusCode } from './plusCode.util.js';
 
 export type PlaceSource = 'senddly' | 'overture' | 'osm';
 

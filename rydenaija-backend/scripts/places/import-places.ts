@@ -7,7 +7,7 @@ import {
   detectCityCode,
   normalizeAddressQuery,
   type CityCode,
-} from "./places.utils";
+} from "../../src/modules/places/places.util.js";
 
 type OsmPlaceKind =
   | "street"
