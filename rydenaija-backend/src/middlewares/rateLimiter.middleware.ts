@@ -25,6 +25,20 @@ export const globalApiLimiter = rateLimit({
   },
 });
 
+export const chatMessageLimiter = rateLimit({
+  windowMs: 10 * 1000,
+  max: 10,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  store: createRedisStore('rl:chat:'),
+  keyGenerator: (req) => req.user?.id ?? 'anonymous',
+  message: {
+    status: 'error',
+    code: 'CHAT_RATE_LIMITED',
+    message: 'You are sending messages too quickly. Please wait a few seconds.',
+  },
+});
+
 /**
  * Strict limiter for OTP & KYC verification endpoints: 5 requests per 10 minutes.
  */

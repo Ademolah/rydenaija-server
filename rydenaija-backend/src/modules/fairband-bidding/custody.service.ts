@@ -2,6 +2,7 @@ import { supabaseAdmin } from '../../config/supabase.js';
 import { AppError } from '../../utils/AppError.js';
 import { sendPushNotification } from '../../utils/push.js';
 import { getIO } from '../../sockets/index.js';
+import { chatService } from '../chat/chat.service.js';
 
 export class CustodyService {
   /**
@@ -60,6 +61,14 @@ export class CustodyService {
         status: 'IN_TRANSIT',
         updatedAt: now,
       });
+
+    void chatService.recordSystemEvent({
+      deliveryId: delivery.id,
+      senderUserId: delivery.sender_id,
+      riderProfileId: delivery.rider_id,
+      eventKey: 'delivery_picked_up',
+      body: 'Parcel picked up · Now in transit to drop-off.',
+    });
 
     void sendPushNotification({
       userId: delivery.sender_id,
@@ -161,6 +170,16 @@ export class CustodyService {
         status: 'DELIVERED',
         updatedAt: now,
       });
+
+    void chatService.closeDeliveryChat({
+      deliveryId: delivery.id,
+      status: 'DELIVERED',
+      senderUserId: delivery.sender_id,
+      riderProfileId: delivery.rider_id,
+      closedAt: completed.chat_closed_at ?? now,
+      eventKey: 'delivery_delivered',
+      reason: 'Delivery completed · Chat is now closed.',
+    });
 
     void sendPushNotification({
       userId: delivery.sender_id,

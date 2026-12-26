@@ -17,6 +17,7 @@ import {
 import { batchingService } from '../geo-dispatch/batching.service.js';
 import { geoService } from '../geo-dispatch/geo.service.js';
 import { getIO } from '../../sockets/index.js';
+import { chatService } from '../chat/chat.service.js';
 
 const BID_TTL_MS = 20_000;
 
@@ -423,6 +424,14 @@ export class BiddingService {
           agreedDeliveryFee: Number(bid.offered_fee),
         });
 
+        void chatService.recordSystemEvent({
+        deliveryId: updatedDelivery.id,
+        senderUserId: delivery.sender_id,
+        riderProfileId: bid.rider_id,
+        eventKey: 'delivery_assigned',
+        body: 'Rider assigned · Use this chat to coordinate pickup details.',
+      });
+
         void sendPushNotification({
           userId: riderProfile.user_id,
           title: 'Offer accepted',
@@ -534,6 +543,18 @@ export class BiddingService {
 
         const io = getIO();
         const wasAssigned = delivery.status === 'ASSIGNED';
+
+        if (wasAssigned) {
+          void chatService.closeDeliveryChat({
+            deliveryId: updatedDelivery.id,
+            status: 'CANCELLED',
+            senderUserId: delivery.sender_id,
+            riderProfileId: delivery.rider_id,
+            closedAt: updatedDelivery.chat_closed_at ?? now,
+            eventKey: 'delivery_cancelled',
+            reason: 'Delivery cancelled · Chat is now closed.',
+          });
+        }
 
         for (const r of riders ?? []) {
           io.to(`user:${r.user_id}`).emit('delivery:cancelled', {

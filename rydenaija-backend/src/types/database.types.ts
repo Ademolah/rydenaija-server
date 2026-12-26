@@ -94,6 +94,7 @@ export type Database = {
       }
       deliveries: {
         Row: {
+          chat_closed_at: string | null
           agreed_delivery_fee: number | null
           assigned_at: string | null
           cancellation_reason: string | null
@@ -140,6 +141,7 @@ export type Database = {
         }
         ComputedFields: never
         Insert: {
+          chat_closed_at?: string | null
           agreed_delivery_fee?: number | null
           assigned_at?: string | null
           cancellation_reason?: string | null
@@ -185,6 +187,7 @@ export type Database = {
           vehicle_id?: string | null
         }
         Update: {
+          chat_closed_at?: string | null
           agreed_delivery_fee?: number | null
           assigned_at?: string | null
           cancellation_reason?: string | null
@@ -256,6 +259,60 @@ export type Database = {
             columns: ["vehicle_id"]
             isOneToOne: false
             referencedRelation: "fleet_vehicles"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      delivery_messages: {
+        Row: {
+          id: string
+          delivery_id: string
+          sender_id: string | null
+          sender_role: string
+          message_type: string
+          body: string
+          client_message_id: string | null
+          event_key: string | null
+          read_at: string | null
+          created_at: string
+        }
+        Insert: {
+          id?: string
+          delivery_id: string
+          sender_id?: string | null
+          sender_role: string
+          message_type?: string
+          body: string
+          client_message_id?: string | null
+          event_key?: string | null
+          read_at?: string | null
+          created_at?: string
+        }
+        Update: {
+          id?: string
+          delivery_id?: string
+          sender_id?: string | null
+          sender_role?: string
+          message_type?: string
+          body?: string
+          client_message_id?: string | null
+          event_key?: string | null
+          read_at?: string | null
+          created_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "delivery_messages_delivery_id_fkey"
+            columns: ["delivery_id"]
+            isOneToOne: false
+            referencedRelation: "deliveries"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "delivery_messages_sender_id_fkey"
+            columns: ["sender_id"]
+            isOneToOne: false
+            referencedRelation: "users"
             referencedColumns: ["id"]
           },
         ]

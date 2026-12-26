@@ -13,6 +13,7 @@ import type {
 
 import { registerBiddingSocketHandlers } from '../modules/fairband-bidding/bidding.socket.js';
 import { registerTelemetryHandlers } from '../modules/geo-dispatch/telemetry.handler.js';
+import { registerChatSocketHandlers } from '../modules/chat/chat.socket.js';
 
 
 export type TypedSocketServer = Server<
@@ -106,35 +107,7 @@ export const initSocketServer = (httpServer: HttpServer): TypedSocketServer => {
 
     registerTelemetryHandlers(io, socket);
     registerBiddingSocketHandlers(io, socket);
-
-   socket.on('delivery:room:join', async (deliveryId, ack) => {
-      if (!user?.id || !deliveryId) {
-        ack?.(false);
-        return;
-      }
-
-      const { data: delivery } = await supabaseAdmin
-        .from('deliveries')
-        .select('id, sender_id, rider_id')
-        .eq('id', deliveryId)
-        .maybeSingle();
-
-      const isParticipant =
-        delivery &&
-        (delivery.sender_id === user.id || delivery.rider_id === user.id);
-
-      if (!isParticipant && user.role !== 'ADMIN') {
-        socket.emit('socket:error', {
-          code: 'FORBIDDEN',
-          message: 'You are not authorized to join this delivery room.',
-        });
-        ack?.(false);
-        return;
-      }
-
-      await socket.join(`delivery:${deliveryId}`);
-      ack?.(true);
-    });
+    registerChatSocketHandlers(io, socket);
     
     socket.on('disconnect', (reason) => {
       logger.debug({ userId: user.id, reason }, 'Socket client disconnected');

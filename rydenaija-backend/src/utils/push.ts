@@ -6,6 +6,9 @@ interface PushPayload {
   title: string;
   body: string;
   data?: Record<string, unknown>;
+  channelId?: string;
+  priority?: 'default' | 'normal' | 'high';
+  sound?: 'default' | null;
 }
 
 interface ExpoPushTicket {
@@ -26,6 +29,9 @@ export async function sendPushNotification({
   title,
   body,
   data,
+  channelId = 'dispatch-alerts',
+  priority = 'high',
+  sound = 'default',
 }: PushPayload): Promise<void> {
   try {
     const { data: user, error: fetchError } = await supabaseAdmin
@@ -41,7 +47,7 @@ export async function sendPushNotification({
 
     const token = user?.expo_push_token?.trim();
     if (!token || !EXPO_TOKEN_PATTERN.test(token)) {
-      logger.debug({ userId }, 'Skipping push notification: no valid Expo token');
+      logger.info({ userId, channelId }, 'Skipping push notification: no valid Expo token');
       return;
     }
 
@@ -54,19 +60,19 @@ export async function sendPushNotification({
       },
       body: JSON.stringify({
         to: token,
-        sound: 'default',
+        sound,
         title,
         body,
         data: data ?? {},
-        priority: 'high',
-        channelId: 'dispatch-alerts',
+        priority,
+        channelId,
       }),
     });
 
     const rawBody = await response.text();
     if (!response.ok) {
       logger.error(
-        { userId, status: response.status, body: rawBody },
+        { userId, channelId, status: response.status, body: rawBody },
         'Expo push API returned non-2xx status'
       );
       return;
@@ -76,19 +82,19 @@ export async function sendPushNotification({
     try {
       parsed = JSON.parse(rawBody);
     } catch {
-      logger.warn({ userId, body: rawBody }, 'Expo push API returned non-JSON body');
+      logger.warn({ userId, channelId, body: rawBody }, 'Expo push API returned non-JSON body');
       return;
     }
 
     if (parsed?.errors && parsed.errors.length > 0) {
-      logger.error({ userId, errors: parsed.errors }, 'Expo push request-level errors');
+      logger.error({ userId, channelId, errors: parsed.errors }, 'Expo push request-level errors');
       return;
     }
 
     const ticket = Array.isArray(parsed?.data) ? parsed.data[0] : parsed?.data;
     if (ticket?.status === 'error') {
       logger.warn(
-        { userId, ticketError: ticket.details?.error, message: ticket.message },
+        { userId, channelId, ticketError: ticket.details?.error, message: ticket.message },
         'Expo push ticket returned error'
       );
 
@@ -102,8 +108,8 @@ export async function sendPushNotification({
       return;
     }
 
-    logger.debug({ userId, ticketId: ticket?.id }, 'Expo push ticket accepted');
+    logger.info({ userId, channelId, ticketId: ticket?.id }, 'Expo push ticket accepted');
   } catch (err) {
-    logger.error({ err, userId }, 'Failed to send Expo push notification');
+    logger.error({ err, userId, channelId }, 'Failed to send Expo push notification');
   }
 }

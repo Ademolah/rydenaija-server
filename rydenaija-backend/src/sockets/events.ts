@@ -5,6 +5,10 @@ import type {
   VehicleFuelType,
 } from '../types/express.js';
 
+export type ChatSenderRole = 'SENDER' | 'RIDER' | 'SYSTEM';
+export type ChatMessageType = 'TEXT' | 'QUICK_REPLY' | 'SYSTEM';
+export type ChatState = 'NOT_OPEN' | 'OPEN' | 'CLOSED';
+
 export interface CourierLocationPayload {
   cityCode: 'LOS' | 'ABV' | 'PHC';
   lat: number;
@@ -22,6 +26,9 @@ export interface ClientToServerEvents {
   'courier:status:toggle': (payload: { isOnline: boolean; cityCode: 'LOS' | 'ABV' | 'PHC' }) => void;
   'delivery:room:join': (deliveryId: string, ack?: (ok: boolean) => void) => void;
   'delivery:room:leave': (deliveryId: string) => void;
+  'chat:room:join': (deliveryId: string, ack?: (res: ChatRoomJoinAck) => void) => void;
+  'chat:room:leave': (deliveryId: string) => void;
+  'chat:typing': (payload: { deliveryId: string; isTyping: boolean }) => void;
 }
 
 export interface ServerToClientEvents {
@@ -117,6 +124,24 @@ export interface ServerToClientEvents {
     reason: string | null;
   }) => void;
   'socket:error': (payload: { code: string; message: string }) => void;
+  'chat:message': (payload: DeliveryChatMessagePayload) => void;
+  'chat:read': (payload: {
+    deliveryId: string;
+    readByUserId: string;
+    readAt: string;
+  }) => void;
+  'chat:typing': (payload: {
+    deliveryId: string;
+    userId: string;
+    senderRole: 'SENDER' | 'RIDER';
+    isTyping: boolean;
+  }) => void;
+  'chat:closed': (payload: {
+    deliveryId: string;
+    status: string;
+    closedAt: string;
+    reason: string;
+  }) => void;
 }
 
 export interface InterServerEvents {
@@ -125,4 +150,24 @@ export interface InterServerEvents {
 
 export interface SocketData {
   user: AuthenticatedUser;
+}
+
+export interface DeliveryChatMessagePayload {
+  id: string;
+  deliveryId: string;
+  senderId: string | null;
+  senderRole: ChatSenderRole;
+  messageType: ChatMessageType;
+  body: string;
+  clientMessageId: string | null;
+  readAt: string | null;
+  createdAt: string;
+}
+
+export interface ChatRoomJoinAck {
+  ok: boolean;
+  chatState?: ChatState;
+  canSend?: boolean;
+  closedAt?: string | null;
+  error?: string;
 }

@@ -15,6 +15,8 @@ import safetyRoutes from './modules/safety-comms/safety.routes.js';
 import settingsRoutes from './modules/settings/settings.routes.js';
 import { handlePaystackWebhook } from './modules/wallet-payments/webhook.controller.js';
 import placesRoutes from './modules/places/places.routes.js';
+import chatRoutes from './modules/chat/chat.routes.js';
+
 
 export const createApp = () => {
   const app = express();
@@ -62,6 +64,7 @@ export const createApp = () => {
   app.use('/api/v1/safety', safetyRoutes);
   app.use('/api/v1/settings', settingsRoutes);
   app.use('/api/v1/places', placesRoutes);
+  app.use('/api/v1/deliveries', chatRoutes);
 
   // 404 Handler
   app.use((req: Request, _res: Response, next: NextFunction) => {
