@@ -3,6 +3,7 @@ import { AppError } from '../../utils/AppError.js';
 import { sendPushNotification } from '../../utils/push.js';
 import { getIO } from '../../sockets/index.js';
 import { chatService } from '../chat/chat.service.js';
+import { dispatchDeliveryCompletedEmail } from '../email/email.dispatchers.js';
 
 export class CustodyService {
   /**
@@ -190,6 +191,24 @@ export class CustodyService {
         trackingCode: completed.tracking_code,
         type: 'DELIVERY_DELIVERED',
       },
+    });
+
+    void dispatchDeliveryCompletedEmail({
+      deliveryId: completed.id,
+      senderUserId: completed.sender_id,
+      trackingCode: completed.tracking_code,
+      agreedDeliveryFee: completed.agreed_delivery_fee,
+      paidAmountKobo: completed.paid_amount_kobo,
+      senderOfferFee: completed.sender_offer_fee,
+      pickupAddress: completed.pickup_address,
+      dropoffAddress: completed.dropoff_address,
+      recipientName: completed.recipient_name,
+      vehicleClass: completed.vehicle_class_requested,
+      deliveryMode: completed.delivery_mode,
+      riderProfileId: completed.rider_id,
+      distanceKm: completed.distance_km,
+      paymentMethod: completed.payment_method || (completed.is_pod ? 'POD' : null),
+      completedAtIso: completed.delivered_at ?? now,
     });
 
     return { delivery: completed, settlement };

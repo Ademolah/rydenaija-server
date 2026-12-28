@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '../../config/supabase.js';
+import { dispatchWelcomeEmail } from '../email/email.dispatchers.js';
 import { AppError } from '../../utils/AppError.js';
 import { hashNin } from '../../utils/crypto.js';
 import { kycProvider } from './kyc.provider.js';
@@ -135,6 +136,14 @@ export class AuthService {
     if (error || !created) {
       throw new AppError('Failed to initialize user profile', 500, 'PROFILE_INIT_FAILED', error);
     }
+
+    void dispatchWelcomeEmail({
+      userId: created.id,
+      email: created.email,
+      fullName: created.full_name,
+      firstName: created.first_name,
+      role: created.role,
+    });
 
     return stripNinHash(created);
   }

@@ -29,7 +29,7 @@ export async function sendPushNotification({
   title,
   body,
   data,
-  channelId = 'dispatch-alerts',
+  channelId = 'dispatch-alerts-v2',
   priority = 'high',
   sound = 'default',
 }: PushPayload): Promise<void> {

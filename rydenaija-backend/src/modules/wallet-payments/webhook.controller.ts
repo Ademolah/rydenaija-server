@@ -7,6 +7,7 @@ import { verifyPaystackSignature } from '../../utils/crypto.js';
 import { getIO } from '../../sockets/index.js';
 import { ledgerService } from './ledger.service.js';
 import { podEscrowService } from './pod-escrow.service.js';
+import { dispatchWithdrawalSuccessEmail } from '../email/email.dispatchers.js';
 import type { PaystackVerifyResult } from './paystack.service.js';
 
 function buildEventKey(eventName: string, rawBody: Buffer, data: Record<string, unknown>): string {
@@ -122,7 +123,8 @@ export const handlePaystackWebhook = async (
             failure_reason: null,
           })
           .eq('reference', reference)
-          .select('user_id, reference, amount_kobo')
+          .is('reversal_ledger_tx_id', null)
+          .select('user_id, reference, amount_kobo, transfer_fee_kobo, bank_name, bank_code, account_number, account_name, processed_at')
           .maybeSingle();
 
         if (payout) {
@@ -130,6 +132,18 @@ export const handlePaystackWebhook = async (
             reference: payout.reference,
             status: 'SUCCESS',
             amountNgn: Number((Number(payout.amount_kobo) / 100).toFixed(2)),
+          });
+
+          void dispatchWithdrawalSuccessEmail({
+            userId: payout.user_id,
+            reference: payout.reference,
+            amountKobo: Number(payout.amount_kobo),
+            transferFeeKobo: Number(payout.transfer_fee_kobo ?? 0),
+            bankName: payout.bank_name,
+            bankCode: payout.bank_code,
+            accountNumber: payout.account_number,
+            accountHolderName: payout.account_name,
+            completedAtIso: payout.processed_at ?? undefined,
           });
         }
       } else if (

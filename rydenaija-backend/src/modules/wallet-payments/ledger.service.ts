@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '../../config/supabase.js';
+import { dispatchWithdrawalSuccessEmail } from '../email/email.dispatchers.js';
 import { logger } from '../../config/logger.js';
 import { AppError } from '../../utils/AppError.js';
 import {
@@ -561,8 +562,29 @@ export class LedgerService {
         .select('*')
         .single();
 
+      const finalPayout = updatedPayout ?? payoutRow;
+
+
+      if (mappedStatus === 'SUCCESS') {
+        void dispatchWithdrawalSuccessEmail({
+          userId: params.userId,
+          reference: finalPayout.reference,
+          amountKobo: Number(finalPayout.amount_kobo),
+          transferFeeKobo: Number(finalPayout.transfer_fee_kobo ?? 0),
+          bankName: finalPayout.bank_name,
+          bankCode: finalPayout.bank_code,
+          accountNumber: finalPayout.account_number,
+          accountHolderName: finalPayout.account_name,
+          completedAtIso: finalPayout.processed_at ?? undefined,
+        });
+
+
+      }
+
+
+
       return {
-        payoutRequest: updatedPayout ?? payoutRow,
+        payoutRequest: finalPayout,
         transaction: debitTx,
         idempotentReplay: false,
       };
