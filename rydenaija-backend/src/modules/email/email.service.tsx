@@ -5,6 +5,7 @@ import { logger } from '../../config/logger.js';
 import { supabaseAdmin } from '../../config/supabase.js';
 import { getEmailConfig } from './email.config.js';
 import type {
+  AuthOtpEmailInput,
   DeliveryCompletedEmailInput,
   EmailSendResult,
   EmailType,
@@ -15,6 +16,7 @@ import { formatNaira, maskAccountLast4 } from './format.js';
 import { DeliveryCompletedEmail } from './templates/DeliveryCompletedEmail.js';
 import { WelcomeEmail } from './templates/WelcomeEmail.js';
 import { WithdrawalSuccessEmail } from './templates/WithdrawalSuccessEmail.js';
+import { VerificationOtpEmail } from './templates/VerificationOtpEmail.js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const STALE_PENDING_MS = 5 * 60 * 1000;
@@ -344,6 +346,39 @@ export const emailService = {
           distanceKm={input.distanceKm}
           paymentMethod={input.paymentMethod}
           completedAtIso={input.completedAtIso}
+          supportEmail={supportEmail}
+        />
+      ),
+    });
+  },
+  async sendAuthOtpEmail(input: AuthOtpEmailInput): Promise<EmailSendResult> {
+    const { supportEmail } = getEmailConfig();
+    const subjectMap: Record<AuthOtpEmailInput['purpose'], string> = {
+      signup: `${input.otp} is your Senddly verification code`,
+      recovery: `${input.otp} is your Senddly password reset code`,
+      magiclink: `${input.otp} is your Senddly sign-in code`,
+      email_change: `${input.otp} confirms your Senddly email change`,
+      reauthentication: `${input.otp} is your Senddly security code`,
+      invite: `${input.otp} is your Senddly invite code`,
+    };
+
+    // Pass recipientUserId: null because auth.users may not exist in public.users yet during signup.
+    // Never include the OTP code inside metadata or logs.
+    return sendOnce({
+      eventKey: input.eventKey,
+      emailType: 'AUTH_OTP',
+      recipientUserId: null,
+      to: input.to,
+      subject: subjectMap[input.purpose],
+      metadata: {
+        purpose: input.purpose,
+        authUserId: input.authUserId ?? null,
+      },
+      react: (
+        <VerificationOtpEmail
+          firstName={input.firstName}
+          otp={input.otp}
+          purpose={input.purpose}
           supportEmail={supportEmail}
         />
       ),

@@ -1,4 +1,16 @@
-export type EmailType = 'WELCOME' | 'WITHDRAWAL_SUCCESS' | 'DELIVERY_COMPLETED';
+export type EmailType =
+  | 'WELCOME'
+  | 'WITHDRAWAL_SUCCESS'
+  | 'DELIVERY_COMPLETED'
+  | 'AUTH_OTP';
+
+export type AuthOtpPurpose =
+  | 'signup'
+  | 'recovery'
+  | 'magiclink'
+  | 'email_change'
+  | 'reauthentication'
+  | 'invite';
 
 export type UserEmailRole = 'SENDER' | 'MERCHANT' | 'RIDER' | 'FLEET_OWNER' | string;
 
@@ -38,6 +50,15 @@ export interface DeliveryCompletedEmailInput {
   distanceKm?: number | null;
   paymentMethod?: string | null;
   completedAtIso?: string;
+}
+
+export interface AuthOtpEmailInput {
+  eventKey: string;
+  authUserId?: string | null;
+  to: string;
+  firstName?: string | null;
+  otp: string;
+  purpose: AuthOtpPurpose;
 }
 
 export interface EmailSendResult {
