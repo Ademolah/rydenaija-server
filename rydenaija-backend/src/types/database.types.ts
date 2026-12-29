@@ -1058,6 +1058,8 @@ export type Database = {
         Row: {
           bvn_verified: boolean
           cac_number: string | null
+          company_name: string | null
+          hub_city: string | null
           created_at: string
           deleted_at: string | null
           deletion_reason: string | null
@@ -1080,6 +1082,8 @@ export type Database = {
         Insert: {
           bvn_verified?: boolean
           cac_number?: string | null
+          company_name?: string | null
+          hub_city?: string | null
           created_at?: string
           deleted_at?: string | null
           deletion_reason?: string | null
@@ -1101,6 +1105,8 @@ export type Database = {
         Update: {
           bvn_verified?: boolean
           cac_number?: string | null
+          company_name?: string | null
+          hub_city?: string | null
           created_at?: string
           deleted_at?: string | null
           deletion_reason?: string | null

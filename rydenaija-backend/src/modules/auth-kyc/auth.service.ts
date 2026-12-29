@@ -1,3 +1,4 @@
+import { logger } from '../../config/logger.js';
 import { supabaseAdmin } from '../../config/supabase.js';
 import { dispatchWelcomeEmail } from '../email/email.dispatchers.js';
 import { AppError } from '../../utils/AppError.js';
@@ -134,7 +135,48 @@ export class AuthService {
       .single();
 
     if (error || !created) {
-      throw new AppError('Failed to initialize user profile', 500, 'PROFILE_INIT_FAILED', error);
+      if (isUniqueViolation(error)) {
+        const { data: raced } = await supabaseAdmin
+          .from('users')
+          .select('*')
+          .eq('id', params.authUserId)
+          .maybeSingle();
+
+        if (raced) {
+          return stripNinHash(raced);
+        }
+
+        const errObj = error as { message?: string; details?: string } | null;
+        const errText = `${errObj?.message ?? ''} ${errObj?.details ?? ''}`.toLowerCase();
+
+        if (errText.includes('phone')) {
+          throw new AppError(
+            'This phone number is already registered to another Senddly account.',
+            409,
+            'DUPLICATE_PHONE'
+          );
+        }
+
+        if (errText.includes('email')) {
+          throw new AppError(
+            'This email address is already registered to another Senddly account.',
+            409,
+            'DUPLICATE_EMAIL'
+          );
+        }
+
+        throw new AppError(
+          'An account with these details already exists.',
+          409,
+          'PROFILE_ALREADY_EXISTS'
+        );
+      }
+
+      logger.error(
+        { err: error, authUserId: params.authUserId },
+        'Failed to initialize user profile'
+      );
+      throw new AppError('Failed to initialize user profile', 500, 'PROFILE_INIT_FAILED');
     }
 
     void dispatchWelcomeEmail({
@@ -401,7 +443,7 @@ export class AuthService {
       .upsert(
         {
           user_id: params.userId,
-          license_number: null,
+          license_number: isBicycle ? null : params.licenseNumber?.trim() || null,
           lasdri_card_number: params.lasdriCardNumber?.trim() || null,
           lassra_id: params.lassraId?.trim() || null,
           nin_hash: ninDigest,
@@ -431,7 +473,8 @@ export class AuthService {
           'DUPLICATE_RIDER_PROFILE'
         );
       }
-      throw new AppError('Failed to save rider KYC profile', 500, 'RIDER_KYC_SAVE_FAILED', riderErr);
+      logger.error({ err: riderErr, userId: params.userId }, 'Failed to save rider KYC profile');
+      throw new AppError('Failed to save rider KYC profile', 500, 'RIDER_KYC_SAVE_FAILED');
     }
 
     const { data: vehicle, error: vehErr } = await supabaseAdmin
@@ -461,7 +504,8 @@ export class AuthService {
           errText.includes('fleet_tag') ? 'DUPLICATE_FLEET_TAG' : 'DUPLICATE_PLATE_NUMBER'
         );
       }
-      throw new AppError('Failed to register dispatch vehicle', 500, 'VEHICLE_SAVE_FAILED', vehErr);
+      logger.error({ err: vehErr, userId: params.userId }, 'Failed to register dispatch vehicle');
+      throw new AppError('Failed to register dispatch vehicle', 500, 'VEHICLE_SAVE_FAILED');
     }
 
     if (!preserveRole && userRow.role !== 'RIDER') {
