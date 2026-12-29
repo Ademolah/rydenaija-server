@@ -39,6 +39,7 @@ export class TrackingService {
         ),
         rider_profiles (
           rating,
+          rating_count,
           users (
             full_name,
             phone_number,

@@ -366,6 +366,36 @@ export type Database = {
           },
         ]
       }
+      delivery_ratings: {
+        Row: {
+          comment: string | null
+          created_at: string
+          delivery_id: string
+          id: string
+          rider_id: string
+          sender_id: string
+          stars: number
+        }
+        Insert: {
+          comment?: string | null
+          created_at?: string
+          delivery_id: string
+          id?: string
+          rider_id: string
+          sender_id: string
+          stars: number
+        }
+        Update: {
+          comment?: string | null
+          created_at?: string
+          delivery_id?: string
+          id?: string
+          rider_id?: string
+          sender_id?: string
+          stars?: number
+        }
+        Relationships: []
+      }
       fleet_vehicles: {
         Row: {
           bike_type: string | null
@@ -882,6 +912,7 @@ export type Database = {
           payout_recipient_code: string | null
           payout_updated_at: string | null
           rating: number
+          rating_count: number
           updated_at: string
           user_id: string
         }
@@ -914,6 +945,7 @@ export type Database = {
           payout_recipient_code?: string | null
           payout_updated_at?: string | null
           rating?: number
+          rating_count?: number
           updated_at?: string
           user_id: string
         }
@@ -945,6 +977,7 @@ export type Database = {
           payout_recipient_code?: string | null
           payout_updated_at?: string | null
           rating?: number
+          rating_count?: number
           updated_at?: string
           user_id?: string
         }

@@ -1,5 +1,6 @@
 import { supabaseAdmin } from '../../config/supabase.js';
-import { redlock } from '../../config/redis.js';
+import { logger } from '../../config/logger.js';
+import { redis, redlock } from '../../config/redis.js';
 import { AppError } from '../../utils/AppError.js';
 import { sendPushNotification } from '../../utils/push.js';
 import {
@@ -19,7 +20,8 @@ import { geoService } from '../geo-dispatch/geo.service.js';
 import { getIO } from '../../sockets/index.js';
 import { chatService } from '../chat/chat.service.js';
 
-const BID_TTL_MS = 20_000;
+const BID_TTL_MS = 90_000;
+const NOTIFIED_RIDERS_TTL_SEC = 3600;
 
 export const MAX_PEDAL_DISTANCE_KM = 5;
 export const MAX_EBIKE_DISTANCE_KM = 8;
@@ -174,6 +176,17 @@ export class BiddingService {
           data: { deliveryId: delivery.id, type: 'NEW_REQUEST' },
         });
       }
+
+      const notifiedUserIds = (riders ?? []).map((r) => r.user_id).filter(Boolean);
+      if (notifiedUserIds.length > 0) {
+        try {
+          const key = `delivery:notified:${delivery.id}`;
+          await redis.sadd(key, ...notifiedUserIds);
+          await redis.expire(key, NOTIFIED_RIDERS_TTL_SEC);
+        } catch (redisErr) {
+          logger.warn({ err: redisErr, deliveryId: delivery.id }, 'Failed to track notified riders');
+        }
+      }
     }
 
     return delivery;
@@ -284,7 +297,7 @@ export class BiddingService {
 
     const { data: riderSummary } = await supabaseAdmin
       .from('rider_profiles')
-      .select('rating, users!inner(full_name)')
+      .select('rating, rating_count, users!inner(full_name)')
       .eq('id', params.riderProfileId)
       .single();
 
@@ -295,19 +308,26 @@ export class BiddingService {
           ? 'BICYCLE'
           : 'MOTORCYCLE'
         : null;
+    const riderRating = Number(riderSummary?.rating ?? 5.0);
+    const riderRatingCount = Number(riderSummary?.rating_count ?? 0);
+    const isInitialOfferMatch =
+      Math.abs(Number(bid.offered_fee) - Number(delivery.sender_offer_fee)) < 0.01;
 
     getIO().to(`user:${delivery.sender_id}`).emit('delivery:bid:received', {
       bidId: bid.id,
       deliveryId: delivery.id,
       riderId: params.riderProfileId,
       riderName: riderUser?.full_name ?? 'Senddly Courier',
-      riderRating: Number(riderSummary?.rating ?? 5.0),
+      riderRating,
+      riderRatingCount,
       offeredFee: Number(bid.offered_fee),
       etaMinutes: bid.eta_minutes,
       expiresAt,
       ttlMs: BID_TTL_MS,
       serverTime,
+      createdAt: bid.created_at ?? serverTime,
       senderOfferFee: Number(delivery.sender_offer_fee),
+      isInitialOfferMatch,
       vehicleClass: vehicle.vehicle_class as VehicleClass,
       bikeType: resolvedBikeType,
       vehicleFuelType: vehicle.fuel_type,
@@ -327,8 +347,245 @@ export class BiddingService {
     return bid;
   }
 
+  private async getInitialRiderLocation(riderProfileId: string): Promise<{
+    lat: number;
+    lng: number;
+    heading?: number;
+    updatedAt?: string;
+  } | null> {
+    try {
+      const meta = await redis.hgetall(`courier:meta:${riderProfileId}`);
+      if (!meta || !meta.lat || !meta.lng) return null;
+      const lat = Number(meta.lat);
+      const lng = Number(meta.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+      const heading = meta.heading !== undefined ? Number(meta.heading) : undefined;
+      return {
+        lat,
+        lng,
+        heading: heading !== undefined && Number.isFinite(heading) ? heading : undefined,
+        updatedAt: meta.updatedAt || undefined,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async broadcastDeliveryClosed(params: {
+    deliveryId: string;
+    trackingCode: string;
+    reason: 'ASSIGNED_TO_OTHER' | 'BID_REJECTED' | 'CANCELLED';
+    excludeUserIds?: string[];
+    extraRiderProfileIds?: string[];
+  }): Promise<void> {
+    try {
+      const excluded = new Set(params.excludeUserIds ?? []);
+      const targetUserIds = new Set<string>();
+
+      if (params.extraRiderProfileIds && params.extraRiderProfileIds.length > 0) {
+        const { data: profiles } = await supabaseAdmin
+          .from('rider_profiles')
+          .select('user_id')
+          .in('id', Array.from(new Set(params.extraRiderProfileIds)));
+        for (const p of profiles ?? []) {
+          if (p.user_id && !excluded.has(p.user_id)) {
+            targetUserIds.add(p.user_id);
+          }
+        }
+      }
+
+      try {
+        const key = `delivery:notified:${params.deliveryId}`;
+        const notified = await redis.smembers(key);
+        for (const uid of notified) {
+          if (uid && !excluded.has(uid)) {
+            targetUserIds.add(uid);
+          }
+        }
+        await redis.del(key);
+      } catch (redisErr) {
+        logger.warn({ err: redisErr, deliveryId: params.deliveryId }, 'Failed reading notified riders from Redis');
+      }
+
+      if (targetUserIds.size === 0) return;
+
+      const io = getIO();
+      for (const uid of targetUserIds) {
+        io.to(`user:${uid}`).emit('delivery:closed', {
+          deliveryId: params.deliveryId,
+          trackingCode: params.trackingCode,
+          reason: params.reason,
+        });
+      }
+    } catch (err) {
+      logger.warn({ err, deliveryId: params.deliveryId }, 'Failed to broadcast delivery:closed');
+    }
+  }
+
   /**
-   * Atomically accepts a courier bid under a Redis Redlock distributed lock.
+   * Lists non-expired pending counter-offers ordered deterministically:
+   * lowest price -> highest proven rating -> most ratings -> earliest submission.
+   */
+  async listDeliveryBids(params: {
+    deliveryId: string;
+    viewerUserId: string;
+    viewerRole: string;
+  }) {
+    const { data: delivery, error } = await supabaseAdmin
+      .from('deliveries')
+      .select('id, sender_id, status, sender_offer_fee')
+      .eq('id', params.deliveryId)
+      .maybeSingle();
+
+    if (error || !delivery) {
+      throw new AppError('Delivery not found', 404, 'DELIVERY_NOT_FOUND');
+    }
+
+    if (delivery.sender_id !== params.viewerUserId && params.viewerRole !== 'ADMIN') {
+      throw new AppError('You are not authorized to view offers for this delivery.', 403, 'FORBIDDEN');
+    }
+
+    const serverTime = new Date().toISOString();
+    if (delivery.status !== 'FAIRBAND_OPEN') {
+      return {
+        deliveryId: delivery.id,
+        status: delivery.status,
+        senderOfferFee: Number(delivery.sender_offer_fee),
+        serverTime,
+        bids: [],
+      };
+    }
+
+    const { data: rows, error: bidsErr } = await supabaseAdmin
+      .from('delivery_bids')
+      .select('id, delivery_id, rider_id, offered_fee, eta_minutes, expires_at, created_at')
+      .eq('delivery_id', delivery.id)
+      .eq('status', 'PENDING')
+      .gt('expires_at', serverTime);
+
+    if (bidsErr) {
+      logger.error({ err: bidsErr, deliveryId: delivery.id }, 'Failed to fetch delivery bids');
+      throw new AppError('Failed to fetch counter-offers.', 500, 'BIDS_FETCH_FAILED');
+    }
+
+    const activeRows = rows ?? [];
+    if (activeRows.length === 0) {
+      return {
+        deliveryId: delivery.id,
+        status: delivery.status,
+        senderOfferFee: Number(delivery.sender_offer_fee),
+        serverTime,
+        bids: [],
+      };
+    }
+
+    const riderIds = Array.from(new Set(activeRows.map((r) => r.rider_id)));
+
+    const [{ data: profiles }, { data: vehicles }] = await Promise.all([
+      supabaseAdmin
+        .from('rider_profiles')
+        .select('id, rating, rating_count, users!inner(full_name)')
+        .in('id', riderIds),
+      supabaseAdmin
+        .from('fleet_vehicles')
+        .select('rider_id, vehicle_class, bike_type, fuel_type, plate_number, fleet_tag, make_model, updated_at')
+        .in('rider_id', riderIds)
+        .eq('is_active', true)
+        .order('updated_at', { ascending: false }),
+    ]);
+
+    const profileMap = new Map<
+      string,
+      { fullName: string; rating: number; ratingCount: number }
+    >();
+    for (const p of profiles ?? []) {
+      const rawUser = p.users as unknown as
+        | { full_name?: string }
+        | Array<{ full_name?: string }>
+        | null;
+      const u = Array.isArray(rawUser) ? rawUser[0] : rawUser;
+      profileMap.set(p.id, {
+        fullName: u?.full_name ?? 'Senddly Courier',
+        rating: Number(p.rating ?? 5.0),
+        ratingCount: Number(p.rating_count ?? 0),
+      });
+    }
+
+    const vehicleMap = new Map<
+      string,
+      {
+        vehicle_class: string;
+        bike_type: string | null;
+        fuel_type: string;
+        plate_number: string | null;
+        fleet_tag: string | null;
+        make_model: string;
+      }
+    >();
+    for (const v of vehicles ?? []) {
+      if (v.rider_id && !vehicleMap.has(v.rider_id)) {
+        vehicleMap.set(v.rider_id, v);
+      }
+    }
+
+    const senderOfferFee = Number(delivery.sender_offer_fee);
+    const bids = activeRows.map((b) => {
+      const p = profileMap.get(b.rider_id);
+      const v = vehicleMap.get(b.rider_id);
+      const offeredFee = Number(b.offered_fee);
+      const resolvedBikeType =
+        v?.vehicle_class === 'BIKE'
+          ? v.bike_type === 'BICYCLE'
+            ? ('BICYCLE' as const)
+            : ('MOTORCYCLE' as const)
+          : null;
+
+      return {
+        bidId: b.id,
+        deliveryId: b.delivery_id,
+        riderId: b.rider_id,
+        riderName: p?.fullName ?? 'Senddly Courier',
+        riderRating: p?.rating ?? 5.0,
+        riderRatingCount: p?.ratingCount ?? 0,
+        offeredFee,
+        etaMinutes: b.eta_minutes,
+        expiresAt: b.expires_at,
+        ttlMs: BID_TTL_MS,
+        serverTime,
+        createdAt: b.created_at,
+        senderOfferFee,
+        isInitialOfferMatch: Math.abs(offeredFee - senderOfferFee) < 0.01,
+        vehicleClass: v?.vehicle_class as VehicleClass | undefined,
+        bikeType: resolvedBikeType,
+        vehicleFuelType: v?.fuel_type ?? null,
+        plateNumber: v?.plate_number ?? null,
+        fleetTag: v?.fleet_tag ?? null,
+        vehicleMakeModel: v?.make_model,
+      };
+    });
+
+    bids.sort((a, b) => {
+      if (a.offeredFee !== b.offeredFee) return a.offeredFee - b.offeredFee;
+      const aScore = a.riderRatingCount > 0 ? a.riderRating : 0;
+      const bScore = b.riderRatingCount > 0 ? b.riderRating : 0;
+      if (aScore !== bScore) return bScore - aScore;
+      if (a.riderRatingCount !== b.riderRatingCount) {
+        return b.riderRatingCount - a.riderRatingCount;
+      }
+      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    });
+
+    return {
+      deliveryId: delivery.id,
+      status: delivery.status,
+      senderOfferFee,
+      serverTime,
+      bids,
+    };
+  }
+
+  /**
+   * Atomically accepts a courier bid under Redis Redlock + conditional DB update.
    */
   async acceptBid(params: { deliveryId: string; bidId: string; senderId: string }) {
     const lock = await redlock.acquire([`delivery:lock:${params.deliveryId}`], 10_000);
@@ -353,7 +610,7 @@ export class BiddingService {
         .select('*')
         .eq('id', params.bidId)
         .eq('delivery_id', params.deliveryId)
-        .single();
+        .maybeSingle();
 
       if (!bid || bid.status !== 'PENDING') {
         throw new AppError('Bid is no longer available', 409, 'BID_UNAVAILABLE');
@@ -368,31 +625,55 @@ export class BiddingService {
         );
       }
 
+      const { data: riderProfile } = await supabaseAdmin
+        .from('rider_profiles')
+        .select('user_id, kyc_status, rating, rating_count, users!inner(full_name, is_active, deleted_at)')
+        .eq('id', bid.rider_id)
+        .maybeSingle();
+
+      const rawRiderUser = riderProfile?.users as unknown as
+        | { full_name?: string; is_active?: boolean; deleted_at?: string | null }
+        | Array<{ full_name?: string; is_active?: boolean; deleted_at?: string | null }>
+        | null;
+      const riderUser = Array.isArray(rawRiderUser) ? rawRiderUser[0] : rawRiderUser;
+
+      if (
+        !riderProfile ||
+        riderProfile.kyc_status !== 'APPROVED' ||
+        !riderUser?.is_active ||
+        riderUser?.deleted_at
+      ) {
+        throw new AppError('This rider is no longer eligible for dispatch.', 409, 'RIDER_UNAVAILABLE');
+      }
+
+      await batchingService.assertRiderCapacity(
+        bid.rider_id,
+        delivery.delivery_mode as DeliveryMode
+      );
+
       const { data: vehicle } = await supabaseAdmin
         .from('fleet_vehicles')
-        .select('id, vehicle_class, bike_type, plate_number, fleet_tag')
+        .select('id, vehicle_class, bike_type, plate_number, fleet_tag, make_model')
         .eq('rider_id', bid.rider_id)
         .eq('is_active', true)
+        .order('updated_at', { ascending: false })
         .limit(1)
-        .single();
+        .maybeSingle();
 
       if (!vehicle) {
         throw new AppError('Rider has no active verified vehicle', 409, 'NO_ACTIVE_VEHICLE');
       }
 
-      const now = new Date().toISOString();
-
-      await supabaseAdmin
+      const { data: losingBids } = await supabaseAdmin
         .from('delivery_bids')
-        .update({ status: 'ACCEPTED' })
-        .eq('id', bid.id);
-
-      await supabaseAdmin
-        .from('delivery_bids')
-        .update({ status: 'REJECTED' })
+        .select('rider_id')
         .eq('delivery_id', params.deliveryId)
+        .eq('status', 'PENDING')
         .neq('id', bid.id);
 
+      const now = new Date().toISOString();
+
+      // Flip delivery FIRST with conditional status check so bids never corrupt on race
       const { data: updatedDelivery, error: updateError } = await supabaseAdmin
         .from('deliveries')
         .update({
@@ -403,28 +684,48 @@ export class BiddingService {
           assigned_at: now,
         })
         .eq('id', params.deliveryId)
+        .eq('status', 'FAIRBAND_OPEN')
         .select('*')
-        .single();
+        .maybeSingle();
 
-      if (updateError || !updatedDelivery) {
+      if (updateError) {
+        logger.error({ err: updateError, deliveryId: params.deliveryId }, 'Failed to lock delivery assignment');
         throw new AppError('Failed to lock delivery assignment', 500, 'ASSIGNMENT_FAILED');
       }
 
-      const { data: riderProfile } = await supabaseAdmin
-        .from('rider_profiles')
-        .select('user_id')
-        .eq('id', bid.rider_id)
-        .single();
+      if (!updatedDelivery) {
+        throw new AppError('Delivery has already been assigned or cancelled', 409, 'ALREADY_ASSIGNED');
+      }
+
+      await supabaseAdmin
+        .from('delivery_bids')
+        .update({ status: 'ACCEPTED' })
+        .eq('id', bid.id);
+
+      await supabaseAdmin
+        .from('delivery_bids')
+        .update({ status: 'REJECTED' })
+        .eq('delivery_id', params.deliveryId)
+        .eq('status', 'PENDING')
+        .neq('id', bid.id);
+
+      const initialRiderLocation = await this.getInitialRiderLocation(bid.rider_id);
+      const resolvedBikeType =
+        vehicle.vehicle_class === 'BIKE'
+          ? vehicle.bike_type === 'BICYCLE'
+            ? ('BICYCLE' as const)
+            : ('MOTORCYCLE' as const)
+          : null;
 
       const io = getIO();
-      if (riderProfile) {
-        io.to(`user:${riderProfile.user_id}`).emit('delivery:assigned', {
-          deliveryId: updatedDelivery.id,
-          riderId: bid.rider_id,
-          agreedDeliveryFee: Number(bid.offered_fee),
-        });
+      io.to(`user:${riderProfile.user_id}`).emit('delivery:assigned', {
+        deliveryId: updatedDelivery.id,
+        riderId: bid.rider_id,
+        agreedDeliveryFee: Number(bid.offered_fee),
+        acceptedVia: 'BID',
+      });
 
-        void chatService.recordSystemEvent({
+      void chatService.recordSystemEvent({
         deliveryId: updatedDelivery.id,
         senderUserId: delivery.sender_id,
         riderProfileId: bid.rider_id,
@@ -432,28 +733,231 @@ export class BiddingService {
         body: 'Rider assigned · Use this chat to coordinate pickup details.',
       });
 
-        void sendPushNotification({
-          userId: riderProfile.user_id,
-          title: 'Offer accepted',
-          body: 'Head to the pickup address to begin the delivery.',
-          data: { deliveryId: updatedDelivery.id, type: 'DELIVERY_ASSIGNED' },
-        });
-      }
+      void sendPushNotification({
+        userId: riderProfile.user_id,
+        title: 'Offer accepted',
+        body: 'Head to the pickup address to begin the delivery.',
+        data: { deliveryId: updatedDelivery.id, type: 'DELIVERY_ASSIGNED' },
+      });
 
       io.to(`user:${delivery.sender_id}`).emit('delivery:assigned', {
         deliveryId: updatedDelivery.id,
         riderId: bid.rider_id,
         agreedDeliveryFee: Number(bid.offered_fee),
         pickupPin: updatedDelivery.pickup_pin,
+        riderName: riderUser?.full_name ?? 'Senddly Courier',
+        riderRating: Number(riderProfile.rating ?? 5.0),
+        riderRatingCount: Number(riderProfile.rating_count ?? 0),
         vehicleClass: vehicle.vehicle_class as VehicleClass,
-        bikeType:
-          vehicle.vehicle_class === 'BIKE'
-            ? vehicle.bike_type === 'BICYCLE'
-              ? 'BICYCLE'
-              : 'MOTORCYCLE'
-            : null,
+        bikeType: resolvedBikeType,
         plateNumber: vehicle.plate_number ?? null,
         fleetTag: vehicle.fleet_tag ?? null,
+        vehicleMakeModel: vehicle.make_model ?? null,
+        acceptedVia: 'BID',
+        initialRiderLocation,
+      });
+
+      void this.broadcastDeliveryClosed({
+        deliveryId: updatedDelivery.id,
+        trackingCode: updatedDelivery.tracking_code,
+        reason: 'ASSIGNED_TO_OTHER',
+        excludeUserIds: [riderProfile.user_id],
+        extraRiderProfileIds: (losingBids ?? []).map((b) => b.rider_id),
+      });
+
+      return updatedDelivery;
+    } finally {
+      await lock.release().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Atomically lets a rider accept the sender's initial offer price,
+   * immediately closing the broadcast and invalidating all pending counter-offers.
+   */
+  async acceptInitialOffer(params: {
+    deliveryId: string;
+    riderProfileId: string;
+    riderUserId: string;
+  }) {
+    const lock = await redlock.acquire([`delivery:lock:${params.deliveryId}`], 10_000);
+
+    try {
+      const { data: delivery, error } = await supabaseAdmin
+        .from('deliveries')
+        .select('*')
+        .eq('id', params.deliveryId)
+        .maybeSingle();
+
+      if (error || !delivery) {
+        throw new AppError('Delivery not found', 404, 'DELIVERY_NOT_FOUND');
+      }
+
+      if (delivery.sender_id === params.riderUserId) {
+        throw new AppError('You cannot accept your own delivery request.', 403, 'SELF_ACCEPT_FORBIDDEN');
+      }
+
+      if (delivery.status !== 'FAIRBAND_OPEN') {
+        throw new AppError(
+          'This delivery has already been accepted or closed.',
+          409,
+          'ALREADY_ASSIGNED'
+        );
+      }
+
+      const { data: vehicle } = await supabaseAdmin
+        .from('fleet_vehicles')
+        .select('id, vehicle_class, bike_type, fuel_type, plate_number, fleet_tag, make_model')
+        .eq('rider_id', params.riderProfileId)
+        .eq('is_active', true)
+        .order('updated_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (!vehicle) {
+        throw new AppError('No active verified vehicle found on your account', 409, 'NO_ACTIVE_VEHICLE');
+      }
+
+      const isBicycle =
+        vehicle.vehicle_class === 'BIKE' && vehicle.bike_type === 'BICYCLE';
+
+      if (isBicycle) {
+        const eligibility = getBicycleDispatchEligibility({
+          vehicleClass: delivery.vehicle_class_requested as VehicleClass,
+          distanceKm: Number(delivery.distance_km),
+          packageCategory: delivery.package_category as PackageCategory,
+        });
+        const allowed =
+          vehicle.fuel_type === 'EV' ? eligibility.allowEBike : eligibility.allowPedal;
+
+        if (!allowed) {
+          const capKm =
+            vehicle.fuel_type === 'EV' ? MAX_EBIKE_DISTANCE_KM : MAX_PEDAL_DISTANCE_KM;
+          throw new AppError(
+            delivery.package_category === 'FRAGILE_CAKE_ELECTRONICS'
+              ? 'Fragile orders require a motorized bike or van.'
+              : `This delivery exceeds the ${capKm} km bicycle limit.`,
+            403,
+            'BICYCLE_ORDER_INELIGIBLE'
+          );
+        }
+      }
+
+      await batchingService.assertRiderCapacity(
+        params.riderProfileId,
+        delivery.delivery_mode as DeliveryMode
+      );
+
+      const { data: losingBids } = await supabaseAdmin
+        .from('delivery_bids')
+        .select('rider_id')
+        .eq('delivery_id', params.deliveryId)
+        .eq('status', 'PENDING');
+
+      const now = new Date().toISOString();
+
+      const { data: updatedDelivery, error: updateError } = await supabaseAdmin
+        .from('deliveries')
+        .update({
+          status: 'ASSIGNED',
+          rider_id: params.riderProfileId,
+          vehicle_id: vehicle.id,
+          agreed_delivery_fee: delivery.sender_offer_fee,
+          assigned_at: now,
+        })
+        .eq('id', params.deliveryId)
+        .eq('status', 'FAIRBAND_OPEN')
+        .select('*')
+        .maybeSingle();
+
+      if (updateError) {
+        logger.error({ err: updateError, deliveryId: params.deliveryId }, 'Failed to accept initial offer');
+        throw new AppError('Failed to lock delivery assignment', 500, 'ASSIGNMENT_FAILED');
+      }
+
+      if (!updatedDelivery) {
+        throw new AppError(
+          'This delivery has already been accepted or closed.',
+          409,
+          'ALREADY_ASSIGNED'
+        );
+      }
+
+      if ((losingBids ?? []).length > 0) {
+        await supabaseAdmin
+          .from('delivery_bids')
+          .update({ status: 'REJECTED' })
+          .eq('delivery_id', params.deliveryId)
+          .eq('status', 'PENDING');
+      }
+
+      const { data: riderProfile } = await supabaseAdmin
+        .from('rider_profiles')
+        .select('rating, rating_count, users!inner(full_name)')
+        .eq('id', params.riderProfileId)
+        .maybeSingle();
+
+      const rawRiderUser = riderProfile?.users as unknown as
+        | { full_name?: string }
+        | Array<{ full_name?: string }>
+        | null;
+      const riderUser = Array.isArray(rawRiderUser) ? rawRiderUser[0] : rawRiderUser;
+      const initialRiderLocation = await this.getInitialRiderLocation(params.riderProfileId);
+      const resolvedBikeType =
+        vehicle.vehicle_class === 'BIKE'
+          ? vehicle.bike_type === 'BICYCLE'
+            ? ('BICYCLE' as const)
+            : ('MOTORCYCLE' as const)
+          : null;
+
+      const agreedFee = Number(delivery.sender_offer_fee);
+      const io = getIO();
+
+      io.to(`user:${params.riderUserId}`).emit('delivery:assigned', {
+        deliveryId: updatedDelivery.id,
+        riderId: params.riderProfileId,
+        agreedDeliveryFee: agreedFee,
+        acceptedVia: 'DIRECT_ACCEPT',
+      });
+
+      io.to(`user:${delivery.sender_id}`).emit('delivery:assigned', {
+        deliveryId: updatedDelivery.id,
+        riderId: params.riderProfileId,
+        agreedDeliveryFee: agreedFee,
+        pickupPin: updatedDelivery.pickup_pin,
+        riderName: riderUser?.full_name ?? 'Senddly Courier',
+        riderRating: Number(riderProfile?.rating ?? 5.0),
+        riderRatingCount: Number(riderProfile?.rating_count ?? 0),
+        vehicleClass: vehicle.vehicle_class as VehicleClass,
+        bikeType: resolvedBikeType,
+        plateNumber: vehicle.plate_number ?? null,
+        fleetTag: vehicle.fleet_tag ?? null,
+        vehicleMakeModel: vehicle.make_model ?? null,
+        acceptedVia: 'DIRECT_ACCEPT',
+        initialRiderLocation,
+      });
+
+      void chatService.recordSystemEvent({
+        deliveryId: updatedDelivery.id,
+        senderUserId: delivery.sender_id,
+        riderProfileId: params.riderProfileId,
+        eventKey: 'delivery_assigned',
+        body: 'Rider accepted your offer · Use this chat to coordinate pickup details.',
+      });
+
+      void sendPushNotification({
+        userId: delivery.sender_id,
+        title: 'Rider accepted your offer',
+        body: `${riderUser?.full_name ?? 'A rider'} accepted ₦${agreedFee.toLocaleString('en-NG')} and is heading to pickup.`,
+        data: { deliveryId: updatedDelivery.id, type: 'DELIVERY_ASSIGNED' },
+      });
+
+      void this.broadcastDeliveryClosed({
+        deliveryId: updatedDelivery.id,
+        trackingCode: updatedDelivery.tracking_code,
+        reason: 'ASSIGNED_TO_OTHER',
+        excludeUserIds: [params.riderUserId],
+        extraRiderProfileIds: (losingBids ?? []).map((b) => b.rider_id),
       });
 
       return updatedDelivery;
@@ -573,6 +1077,19 @@ export class BiddingService {
             data: { deliveryId: updatedDelivery.id, type: 'DELIVERY_CANCELLED' },
           });
         }
+
+        void this.broadcastDeliveryClosed({
+          deliveryId: updatedDelivery.id,
+          trackingCode: updatedDelivery.tracking_code,
+          reason: 'CANCELLED',
+          excludeUserIds: (riders ?? []).map((r) => r.user_id),
+        });
+      } else {
+        void this.broadcastDeliveryClosed({
+          deliveryId: updatedDelivery.id,
+          trackingCode: updatedDelivery.tracking_code,
+          reason: 'CANCELLED',
+        });
       }
 
       return updatedDelivery;

@@ -51,12 +51,15 @@ export interface ServerToClientEvents {
     riderId: string;
     riderName: string;
     riderRating: number;
+    riderRatingCount?: number;
     offeredFee: number;
     etaMinutes: number;
     expiresAt: string;
     ttlMs?: number;
     serverTime?: string;
+    createdAt?: string;
     senderOfferFee?: number;
+    isInitialOfferMatch?: boolean;
     vehicleClass?: VehicleClass;
     bikeType?: BikeType | null;
     vehicleFuelType?: string | null;
@@ -69,10 +72,21 @@ export interface ServerToClientEvents {
     riderId: string;
     agreedDeliveryFee: number;
     pickupPin?: string;
+    riderName?: string;
+    riderRating?: number;
+    riderRatingCount?: number;
     vehicleClass?: VehicleClass;
     bikeType?: BikeType | null;
     plateNumber?: string | null;
     fleetTag?: string | null;
+    vehicleMakeModel?: string | null;
+    acceptedVia?: 'BID' | 'DIRECT_ACCEPT';
+    initialRiderLocation?: {
+      lat: number;
+      lng: number;
+      heading?: number;
+      updatedAt?: string;
+    } | null;
   }) => void;
   'delivery:status_changed': (payload: {
     deliveryId: string;
@@ -122,6 +136,18 @@ export interface ServerToClientEvents {
     trackingCode: string;
     cancelledBy: string;
     reason: string | null;
+  }) => void;
+  'delivery:closed': (payload: {
+    deliveryId: string;
+    trackingCode: string;
+    reason: 'ASSIGNED_TO_OTHER' | 'BID_REJECTED' | 'CANCELLED';
+  }) => void;
+  'delivery:rating:submitted': (payload: {
+    deliveryId: string;
+    riderId: string;
+    stars: number;
+    rating: number;
+    ratingCount: number;
   }) => void;
   'socket:error': (payload: { code: string; message: string }) => void;
   'chat:message': (payload: DeliveryChatMessagePayload) => void;

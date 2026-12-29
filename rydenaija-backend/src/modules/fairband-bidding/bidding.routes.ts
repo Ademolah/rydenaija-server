@@ -8,6 +8,7 @@ import { requireIdempotency } from '../../middlewares/idempotency.middleware.js'
 import { fairBandEngine } from './fairband.engine.js';
 import { biddingService } from './bidding.service.js';
 import { custodyService } from './custody.service.js';
+import { ratingService } from './rating.service.js';
 import { AppError } from '../../utils/AppError.js';
 
 const router = Router();
@@ -230,5 +231,98 @@ router.post(
   }
 );
 
+
+const deliveryIdParamsSchema = z.object({
+  params: z.object({ deliveryId: z.string().uuid() }),
+});
+
+router.get(
+  '/deliveries/:deliveryId/bids',
+  requireAuth,
+  validateRequest(deliveryIdParamsSchema),
+  async (req, res, next) => {
+    try {
+      const result = await biddingService.listDeliveryBids({
+        deliveryId: req.params.deliveryId as string,
+        viewerUserId: req.user!.id,
+        viewerRole: req.user!.role,
+      });
+
+      res.json({ status: 'success', data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/deliveries/:deliveryId/accept',
+  requireAuth,
+  requireApprovedRider,
+  financialActionLimiter,
+  validateRequest(deliveryIdParamsSchema),
+  async (req, res, next) => {
+    try {
+      const delivery = await biddingService.acceptInitialOffer({
+        deliveryId: req.params.deliveryId as string,
+        riderProfileId: req.user!.rider_profile_id!,
+        riderUserId: req.user!.id,
+      });
+
+      res.json({ status: 'success', data: delivery });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+const ratingSchema = z.object({
+  params: z.object({ deliveryId: z.string().uuid() }),
+  body: z.object({
+    stars: z.number().int().min(1).max(5),
+    comment: z.string().trim().max(500).optional(),
+  }),
+});
+
+router.get(
+  '/deliveries/:deliveryId/rating',
+  requireAuth,
+  validateRequest(deliveryIdParamsSchema),
+  async (req, res, next) => {
+    try {
+      const result = await ratingService.getDeliveryRating({
+        deliveryId: req.params.deliveryId as string,
+        viewerUserId: req.user!.id,
+        viewerRiderProfileId: req.user!.rider_profile_id,
+        viewerRole: req.user!.role,
+      });
+
+      res.json({ status: 'success', data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/deliveries/:deliveryId/rating',
+  requireAuth,
+  requireRole('SENDER', 'MERCHANT'),
+  validateRequest(ratingSchema),
+  async (req, res, next) => {
+    try {
+      const result = await ratingService.submitDeliveryRating({
+        deliveryId: req.params.deliveryId as string,
+        senderId: req.user!.id,
+        stars: req.body.stars,
+        comment: req.body.comment,
+      });
+
+      res.status(201).json({ status: 'success', data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 export default router;
