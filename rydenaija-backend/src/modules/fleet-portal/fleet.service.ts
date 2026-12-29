@@ -1,3 +1,4 @@
+import { logger } from '../../config/logger.js';
 import { supabaseAdmin } from '../../config/supabase.js';
 import { redis } from '../../config/redis.js';
 import { AppError } from '../../utils/AppError.js';
@@ -25,7 +26,10 @@ function assertFutureOrToday(dateStr: string, label: string): void {
 }
 
 export class FleetService {
-  private async resolveVerifiedRiderProfileId(rawPhone: string): Promise<string> {
+  private async resolveVerifiedRiderProfileId(
+    rawPhone: string,
+    excludeVehicleId?: string
+  ): Promise<string> {
     const normalizedPhone = normalizeNigeriaPhone(rawPhone);
     if (!normalizedPhone) {
       throw new AppError(
@@ -37,15 +41,23 @@ export class FleetService {
 
     const { data: userRow, error: userErr } = await supabaseAdmin
       .from('users')
-      .select('id, role, kyc_tier, full_name')
+      .select('id, role, kyc_tier, full_name, is_active, deleted_at')
       .eq('phone_number', normalizedPhone)
       .maybeSingle();
 
-    if (userErr || !userRow) {
+    if (userErr || !userRow || userRow.deleted_at) {
       throw new AppError(
         'No Senddly account found with that phone number.',
         404,
         'RIDER_NOT_FOUND'
+      );
+    }
+
+    if (!userRow.is_active) {
+      throw new AppError(
+        'This rider account is currently suspended.',
+        400,
+        'RIDER_SUSPENDED'
       );
     }
 
@@ -67,7 +79,7 @@ export class FleetService {
 
     const { data: riderProfile, error: riderErr } = await supabaseAdmin
       .from('rider_profiles')
-      .select('id')
+      .select('id, kyc_status')
       .eq('user_id', userRow.id)
       .maybeSingle();
 
@@ -76,6 +88,34 @@ export class FleetService {
         'This rider has not completed their courier license profile yet.',
         400,
         'RIDER_PROFILE_MISSING'
+      );
+    }
+
+    if (riderProfile.kyc_status === 'REJECTED' || riderProfile.kyc_status === 'SUSPENDED') {
+      throw new AppError(
+        'This rider is not eligible for fleet assignment.',
+        400,
+        'RIDER_NOT_ELIGIBLE'
+      );
+    }
+
+    let conflictQuery = supabaseAdmin
+      .from('fleet_vehicles')
+      .select('id')
+      .eq('rider_id', riderProfile.id)
+      .eq('is_active', true)
+      .limit(1);
+
+    if (excludeVehicleId) {
+      conflictQuery = conflictQuery.neq('id', excludeVehicleId);
+    }
+
+    const { data: existingAssignment } = await conflictQuery;
+    if (existingAssignment && existingAssignment.length > 0) {
+      throw new AppError(
+        'This rider is already assigned to another active vehicle.',
+        409,
+        'RIDER_ALREADY_ASSIGNED'
       );
     }
 
@@ -119,7 +159,8 @@ export class FleetService {
       .order('created_at', { ascending: false });
 
     if (error) {
-      throw new AppError('Failed to fetch fleet vehicles', 500, 'FLEET_FETCH_FAILED', error);
+      logger.error({ err: error, fleetOwnerId }, 'Failed to fetch fleet vehicles');
+      throw new AppError('Failed to fetch fleet vehicles', 500, 'FLEET_FETCH_FAILED');
     }
 
     const enriched = await Promise.all(
@@ -154,7 +195,7 @@ export class FleetService {
           updatedAt?: string;
         } | null = null;
 
-        if (rider?.id) {
+        if (rider?.id && rider.kyc_status === 'APPROVED') {
           try {
             const liveMeta = await redis.hgetall(`courier:meta:${rider.id}`);
             if (liveMeta && liveMeta.lat) {
@@ -264,7 +305,8 @@ export class FleetService {
           'DUPLICATE_PLATE_NUMBER'
         );
       }
-      throw new AppError('Failed to add fleet vehicle', 500, 'FLEET_VEHICLE_CREATE_FAILED', error);
+      logger.error({ err: error, fleetOwnerId: params.fleetOwnerId }, 'Failed to add fleet vehicle');
+      throw new AppError('Failed to add fleet vehicle', 500, 'FLEET_VEHICLE_CREATE_FAILED');
     }
 
     return created;
@@ -294,7 +336,10 @@ export class FleetService {
     }
 
     const riderId = params.riderPhoneNumber?.trim()
-      ? await this.resolveVerifiedRiderProfileId(params.riderPhoneNumber.trim())
+      ? await this.resolveVerifiedRiderProfileId(
+          params.riderPhoneNumber.trim(),
+          params.vehicleId
+        )
       : null;
 
     const { data: updated, error: updateErr } = await supabaseAdmin
@@ -305,7 +350,8 @@ export class FleetService {
       .single();
 
     if (updateErr || !updated) {
-      throw new AppError('Failed to update rider assignment', 500, 'ASSIGN_RIDER_FAILED', updateErr);
+      logger.error({ err: updateErr, vehicleId: params.vehicleId }, 'Failed to update rider assignment');
+      throw new AppError('Failed to update rider assignment', 500, 'ASSIGN_RIDER_FAILED');
     }
 
     return updated;
@@ -342,7 +388,8 @@ export class FleetService {
       .single();
 
     if (updateErr || !updated) {
-      throw new AppError('Failed to update vehicle status', 500, 'VEHICLE_STATUS_FAILED', updateErr);
+      logger.error({ err: updateErr, vehicleId: params.vehicleId }, 'Failed to update vehicle status');
+      throw new AppError('Failed to update vehicle status', 500, 'VEHICLE_STATUS_FAILED');
     }
 
     return updated;
