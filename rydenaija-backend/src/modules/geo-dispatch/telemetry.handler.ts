@@ -20,6 +20,59 @@ import type {
 
 const APPROACHING_RADIUS_METERS = 500;
 const VEHICLE_SPEC_CACHE_TTL_SEC = 300;
+const DELIVERY_OWNER_CACHE_TTL_SEC = 30;
+const DELIVERY_OWNER_NEGATIVE_TTL_SEC = 5;
+const ACTIVE_TELEMETRY_STATUSES = new Set([
+  'ASSIGNED',
+  'RIDER_AT_PICKUP',
+  'PICKED_UP',
+  'IN_TRANSIT',
+  'RIDER_AT_DROPOFF',
+]);
+
+async function verifyCourierOwnsActiveDelivery(
+  deliveryId: string,
+  riderProfileId: string
+): Promise<boolean> {
+  const cacheKey = 'delivery:owner:' + deliveryId;
+  try {
+    const cached = await redis.get(cacheKey);
+    if (cached !== null) {
+      return cached !== 'NONE' && cached === riderProfileId;
+    }
+  } catch {
+    // Fall through to DB lookup
+  }
+
+  const { data: delivery, error } = await supabaseAdmin
+    .from('deliveries')
+    .select('rider_id, status')
+    .eq('id', deliveryId)
+    .maybeSingle();
+
+  if (error) {
+    logger.warn({ err: error, deliveryId, riderProfileId }, 'Telemetry ownership lookup failed');
+    return false;
+  }
+
+  const isActive =
+    Boolean(delivery?.rider_id) &&
+    ACTIVE_TELEMETRY_STATUSES.has(String(delivery?.status ?? ''));
+
+  if (!isActive || !delivery?.rider_id) {
+    await redis
+      .set(cacheKey, 'NONE', 'EX', DELIVERY_OWNER_NEGATIVE_TTL_SEC)
+      .catch(() => undefined);
+    return false;
+  }
+
+  const ownerId = String(delivery.rider_id);
+  await redis
+    .set(cacheKey, ownerId, 'EX', DELIVERY_OWNER_CACHE_TTL_SEC)
+    .catch(() => undefined);
+
+  return ownerId === riderProfileId;
+}
 
 interface CachedVehicleSpec {
   vehicleClass: VehicleClass;
@@ -184,17 +237,44 @@ async function checkAndNotifyApproaching(
   riderLat: number,
   riderLng: number
 ): Promise<void> {
-  const dedupeKey = `notify:approaching:${deliveryId}`;
-  const alreadySent = await redis.get(dedupeKey);
-  if (alreadySent) return;
+  const pickupDedupeKey = `notify:approaching_pickup:${deliveryId}`;
+  const dropoffDedupeKey = `notify:approaching:${deliveryId}`;
+  const [pickupSent, dropoffSent] = await redis.mget(pickupDedupeKey, dropoffDedupeKey);
+  if (pickupSent && dropoffSent) return;
 
   const { data: delivery } = await supabaseAdmin
     .from('deliveries')
-    .select('id, tracking_code, sender_id, status, dropoff_location, dropoff_address')
+    .select('id, tracking_code, sender_id, status, pickup_location, pickup_address, dropoff_location, dropoff_address')
     .eq('id', deliveryId)
     .maybeSingle();
 
-  if (!delivery || !['PICKED_UP', 'IN_TRANSIT'].includes(delivery.status)) {
+  if (!delivery) return;
+
+  if (delivery.status === 'ASSIGNED') {
+    if (pickupSent) return;
+    const pickup = parsePoint(delivery.pickup_location);
+    if (!pickup) return;
+
+    const distance = haversineMeters(riderLat, riderLng, pickup.lat, pickup.lng);
+    if (distance > APPROACHING_RADIUS_METERS) return;
+
+    const locked = await redis.set(pickupDedupeKey, '1', 'EX', 3600, 'NX');
+    if (locked !== 'OK') return;
+
+    await sendPushNotification({
+      userId: delivery.sender_id,
+      title: 'Rider is almost at pickup',
+      body: `Your courier is less than 500m from ${delivery.pickup_address}. Have your parcel and 4-digit pickup PIN ready.`,
+      data: {
+        deliveryId: delivery.id,
+        trackingCode: delivery.tracking_code,
+        type: 'RIDER_APPROACHING_PICKUP',
+      },
+    });
+    return;
+  }
+
+  if (!['PICKED_UP', 'IN_TRANSIT'].includes(delivery.status) || dropoffSent) {
     return;
   }
 
@@ -204,7 +284,7 @@ async function checkAndNotifyApproaching(
   const distance = haversineMeters(riderLat, riderLng, dropoff.lat, dropoff.lng);
   if (distance > APPROACHING_RADIUS_METERS) return;
 
-  const locked = await redis.set(dedupeKey, '1', 'EX', 3600, 'NX');
+  const locked = await redis.set(dropoffDedupeKey, '1', 'EX', 3600, 'NX');
   if (locked !== 'OK') return;
 
   await sendPushNotification({
@@ -253,24 +333,30 @@ export const registerTelemetryHandlers = (
       });
 
       if (payload.activeDeliveryId) {
-        io.to(`delivery:${payload.activeDeliveryId}`).emit('delivery:courier_telemetry', {
-          deliveryId: payload.activeDeliveryId,
-          lat: payload.lat,
-          lng: payload.lng,
-          heading: payload.heading,
-          timestamp: new Date().toISOString(),
-        });
-
-        void checkAndNotifyApproaching(
+        const ownsActiveDelivery = await verifyCourierOwnsActiveDelivery(
           payload.activeDeliveryId,
-          payload.lat,
-          payload.lng
-        ).catch((err) => {
-          logger.error(
-            { err, deliveryId: payload.activeDeliveryId },
-            'Approaching proximity notification failed'
-          );
-        });
+          user.rider_profile_id
+        );
+        if (ownsActiveDelivery) {
+          io.to('delivery:' + payload.activeDeliveryId).emit('delivery:courier_telemetry', {
+            deliveryId: payload.activeDeliveryId,
+            lat: payload.lat,
+            lng: payload.lng,
+            heading: payload.heading,
+            timestamp: new Date().toISOString(),
+          });
+
+          void checkAndNotifyApproaching(
+            payload.activeDeliveryId,
+            payload.lat,
+            payload.lng
+          ).catch((err) => {
+            logger.error(
+              { err, deliveryId: payload.activeDeliveryId },
+              'Approaching proximity notification failed'
+            );
+          });
+        }
       }
     } catch (err) {
       logger.error({ err, riderId: user.rider_profile_id }, 'Telemetry update failed');

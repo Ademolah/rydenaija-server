@@ -14,6 +14,9 @@ export interface NearbyCourier {
   distanceMeters: number;
   lng: number;
   lat: number;
+  vehicleClass?: VehicleClass;
+  bikeType?: BikeType | null;
+  heading?: number;
 }
 
 function resolveBikeGeoKey(
@@ -123,7 +126,7 @@ export class GeoService {
 
   /**
    * Finds online couriers within radiusMeters whose heartbeat TTL is still alive.
-   * For BIKE orders, bicycles & e-bikes are included only when explicitly allowed by eligibility rules.
+   * Batch-reads courier:meta hashes in one Redis pipeline to attach vehicle metadata.
    */
   async findNearbyActiveCouriers(params: {
     cityCode: CityCode;
@@ -187,22 +190,65 @@ export class GeoService {
 
       const staleMembers: string[] = [];
 
-      for (const [riderProfileId, distStr, [cLngStr, cLatStr]] of rawResults) {
-        const isAlive = await redis.exists(`courier:meta:${riderProfileId}`);
-        if (!isAlive) {
-          staleMembers.push(riderProfileId);
-          continue;
+      if (rawResults.length > 0) {
+        const metaPipeline = redis.pipeline();
+        for (const [riderProfileId] of rawResults) {
+          metaPipeline.hgetall(`courier:meta:${riderProfileId}`);
         }
+        const metaResults = await metaPipeline.exec();
 
-        const distanceMeters = Number.parseFloat(distStr);
-        const existing = byRider.get(riderProfileId);
-        if (!existing || distanceMeters < existing.distanceMeters) {
-          byRider.set(riderProfileId, {
-            riderProfileId,
-            distanceMeters,
-            lng: Number.parseFloat(cLngStr),
-            lat: Number.parseFloat(cLatStr),
-          });
+        for (let i = 0; i < rawResults.length; i++) {
+          const entry = rawResults[i];
+          if (!entry) continue;
+          const [riderProfileId, distStr, [cLngStr, cLatStr]] = entry;
+          const metaEntry = metaResults?.[i];
+          const metaErr = metaEntry?.[0] ?? null;
+          const rawMeta = metaEntry?.[1] ?? null;
+          const meta =
+            !metaErr && rawMeta && typeof rawMeta === 'object'
+              ? (rawMeta as Record<string, string>)
+              : null;
+
+          if (!meta || Object.keys(meta).length === 0) {
+            staleMembers.push(riderProfileId);
+            continue;
+          }
+
+          const rawVehicleClass = meta.vehicleClass;
+          const resolvedVehicleClass: VehicleClass | undefined =
+            rawVehicleClass === 'BIKE' ||
+            rawVehicleClass === 'MINI_VAN' ||
+            rawVehicleClass === 'TRUCK'
+              ? rawVehicleClass
+              : undefined;
+
+          const resolvedBikeType: BikeType | null =
+            meta.bikeType === 'BICYCLE' || meta.bikeType === 'MOTORCYCLE'
+              ? meta.bikeType
+              : null;
+
+          const parsedHeading = Number.parseFloat(meta.heading ?? '');
+          const resolvedHeading = Number.isFinite(parsedHeading)
+            ? parsedHeading
+            : undefined;
+
+          const distanceMeters = Number.parseFloat(distStr);
+          const existing = byRider.get(riderProfileId);
+          if (!existing || distanceMeters < existing.distanceMeters) {
+            byRider.set(riderProfileId, {
+              riderProfileId,
+              distanceMeters,
+              lng: Number.parseFloat(cLngStr),
+              lat: Number.parseFloat(cLatStr),
+              ...(resolvedVehicleClass
+                ? { vehicleClass: resolvedVehicleClass }
+                : {}),
+              bikeType: resolvedBikeType,
+              ...(resolvedHeading !== undefined
+                ? { heading: resolvedHeading }
+                : {}),
+            });
+          }
         }
       }
 
