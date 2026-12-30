@@ -325,4 +325,24 @@ router.post(
   }
 );
 
+router.get(
+  '/deliveries/:deliveryId/sender',
+  requireAuth,
+  requireApprovedRider,
+  validateRequest(deliveryIdParamsSchema),
+  async (req, res, next) => {
+    try {
+      const result = await biddingService.getDeliverySenderName({
+        deliveryId: req.params.deliveryId as string,
+        viewerRiderProfileId: req.user!.rider_profile_id,
+        viewerRole: req.user!.role,
+      });
+
+      res.json({ status: 'success', data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 export default router;

@@ -585,6 +585,52 @@ export class BiddingService {
   }
 
   /**
+   * Returns only the sender display name for the assigned rider while a delivery is ongoing.
+   */
+  async getDeliverySenderName(params: {
+    deliveryId: string;
+    viewerRiderProfileId?: string;
+    viewerRole: string;
+  }): Promise<{ senderName: string | null; isOngoing: boolean }> {
+    const { data: delivery, error } = await supabaseAdmin
+      .from('deliveries')
+      .select('id, sender_id, rider_id, status')
+      .eq('id', params.deliveryId)
+      .maybeSingle();
+
+    if (error || !delivery) {
+      throw new AppError('Delivery not found', 404, 'DELIVERY_NOT_FOUND');
+    }
+
+    const isAssignedRider =
+      Boolean(params.viewerRiderProfileId) &&
+      delivery.rider_id === params.viewerRiderProfileId;
+    const isAdmin = params.viewerRole === 'ADMIN';
+
+    if (!isAssignedRider && !isAdmin) {
+      throw new AppError('You are not authorized to view this delivery sender.', 403, 'FORBIDDEN');
+    }
+
+    const status = String(delivery.status ?? '').toUpperCase();
+    const isOngoing = !['DELIVERED', 'CANCELLED', 'FAIRBAND_OPEN'].includes(status);
+    if (!isOngoing) {
+      return { senderName: null, isOngoing: false };
+    }
+
+    const { data: senderUser } = await supabaseAdmin
+      .from('users')
+      .select('full_name')
+      .eq('id', delivery.sender_id)
+      .maybeSingle();
+
+    const rawName = senderUser?.full_name;
+    const senderName =
+      typeof rawName === 'string' && rawName.trim() ? rawName.trim() : null;
+
+    return { senderName, isOngoing: true };
+  }
+
+  /**
    * Atomically accepts a courier bid under Redis Redlock + conditional DB update.
    */
   async acceptBid(params: { deliveryId: string; bidId: string; senderId: string }) {
