@@ -8,7 +8,10 @@ interface PushPayload {
   data?: Record<string, unknown>;
   channelId?: string;
   priority?: 'default' | 'normal' | 'high';
-  sound?: 'default' | null;
+  sound?: string | null;
+  ttl?: number;
+  interruptionLevel?: 'active' | 'passive' | 'time-sensitive' | 'critical';
+  mutableContent?: boolean;
 }
 
 interface ExpoPushTicket {
@@ -32,6 +35,9 @@ export async function sendPushNotification({
   channelId = 'dispatch-alerts-v2',
   priority = 'high',
   sound = 'default',
+  ttl,
+  interruptionLevel,
+  mutableContent,
 }: PushPayload): Promise<void> {
   try {
     const { data: user, error: fetchError } = await supabaseAdmin
@@ -51,22 +57,39 @@ export async function sendPushNotification({
       return;
     }
 
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Accept-Encoding': 'gzip, deflate',
+      'Content-Type': 'application/json',
+    };
+    const expoAccessToken = process.env.EXPO_ACCESS_TOKEN?.trim();
+    if (expoAccessToken) {
+      headers.Authorization = `Bearer ${expoAccessToken}`;
+    }
+
+    const message: Record<string, unknown> = {
+      to: token,
+      sound,
+      title,
+      body,
+      data: data ?? {},
+      priority,
+      channelId,
+    };
+    if (typeof ttl === 'number') {
+      message.ttl = ttl;
+    }
+    if (interruptionLevel) {
+      message.interruptionLevel = interruptionLevel;
+    }
+    if (typeof mutableContent === 'boolean') {
+      message.mutableContent = mutableContent;
+    }
+
     const response = await fetch(EXPO_PUSH_URL, {
       method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Accept-Encoding': 'gzip, deflate',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        to: token,
-        sound,
-        title,
-        body,
-        data: data ?? {},
-        priority,
-        channelId,
-      }),
+      headers,
+      body: JSON.stringify(message),
     });
 
     const rawBody = await response.text();
