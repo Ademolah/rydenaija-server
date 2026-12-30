@@ -24,7 +24,7 @@ function getPurposeCopy(purpose: AuthOtpPurpose): {
       return {
         pill: 'Password Reset',
         heading: 'Reset your password',
-        body: 'Enter this 6-digit code inside the Senddly app to reset your password.',
+        body: 'Enter this 6-digit code in Senddly to reset your password.',
         codeLabel: 'Reset code',
         preview: 'Your Senddly password reset code',
       };
