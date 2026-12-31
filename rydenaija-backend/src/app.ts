@@ -1,7 +1,7 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
-import { env } from './config/env.js';
+import { getAllowedCorsOrigins } from './config/cors.js';
 import { logger } from './config/logger.js';
 import { globalApiLimiter } from './middlewares/rateLimiter.middleware.js';
 import { AppError } from './utils/AppError.js';
@@ -19,37 +19,55 @@ import placesRoutes from './modules/places/places.routes.js';
 import chatRoutes from './modules/chat/chat.routes.js';
 import adminRoutes from './modules/admin/admin.routes.js';
 
+const getSafePath = (req: Request): string => {
+  const withoutQuery = (req.originalUrl ?? req.path).split('?')[0] ?? req.path;
+  return withoutQuery.replace(/\/track\/[^/]+/i, '/track/[REDACTED]');
+};
 
 export const createApp = () => {
   const app = express();
+  const allowedOrigins = getAllowedCorsOrigins();
 
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  // Security headers & CORS
   app.use(helmet());
   app.use(
     cors({
-      origin: env.CORS_ORIGIN.split(',').map((o) => o.trim()),
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        if (allowedOrigins.includes(origin)) return callback(null, true);
+        return callback(new AppError('Origin not allowed by CORS', 403, 'CORS_FORBIDDEN'));
+      },
       credentials: true,
     })
   );
 
-  // Capture raw Buffer before JSON parsing for Paystack HMAC-SHA512 webhook verification
-  app.use(
-    express.json({
-      limit: '1mb',
-      verify: (req, _res, buf) => {
-        (req as Request).rawBody = buf;
-      },
-    })
+  const captureRawBody = (req: Request, _res: Response, buf: Buffer) => {
+    req.rawBody = buf;
+  };
+
+  app.post(
+    '/api/v1/wallet/webhooks/paystack',
+    express.json({ limit: '256kb', verify: captureRawBody }),
+    handlePaystackWebhook
+  );
+  app.post(
+    '/api/v1/webhooks/supabase-auth-email',
+    express.json({ limit: '256kb', verify: captureRawBody }),
+    handleSupabaseAuthEmailHook
   );
 
-  app.post('/api/v1/wallet/webhooks/paystack', handlePaystackWebhook);
-  app.post('/api/v1/webhooks/supabase-auth-email', handleSupabaseAuthEmailHook);
+  app.use(express.json({ limit: '100kb' }));
+
+  app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
 
   app.use(globalApiLimiter);
 
-  // Health & readiness probe
   app.get('/health', (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
@@ -58,7 +76,6 @@ export const createApp = () => {
     });
   });
 
-  // API v1 Routes
   app.use('/api/v1/auth', authRoutes);
   app.use('/api/v1/geo', geoRoutes);
   app.use('/api/v1/dispatch', biddingRoutes);
@@ -70,16 +87,35 @@ export const createApp = () => {
   app.use('/api/v1/deliveries', chatRoutes);
   app.use('/api/v1/admin', adminRoutes);
 
-  // 404 Handler
   app.use((req: Request, _res: Response, next: NextFunction) => {
-    next(new AppError(`Route ${req.method} ${req.originalUrl} not found`, 404, 'NOT_FOUND'));
+    next(new AppError(`Route ${req.method} ${getSafePath(req)} not found`, 404, 'NOT_FOUND'));
   });
 
-  // Centralized Error Handler
   app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const safePath = getSafePath(req);
+    const bodyErr = err as { type?: string } | null;
+
+    if (bodyErr?.type === 'entity.parse.failed') {
+      res.status(400).json({
+        status: 'error',
+        code: 'INVALID_JSON',
+        message: 'Malformed JSON request body.',
+      });
+      return;
+    }
+
+    if (bodyErr?.type === 'entity.too.large') {
+      res.status(413).json({
+        status: 'error',
+        code: 'PAYLOAD_TOO_LARGE',
+        message: 'Request body exceeds the allowed size limit.',
+      });
+      return;
+    }
+
     if (err instanceof AppError) {
       logger.warn(
-        { code: err.code, statusCode: err.statusCode, path: req.originalUrl },
+        { code: err.code, statusCode: err.statusCode, path: safePath },
         err.message
       );
       res.status(err.statusCode).json({
@@ -91,7 +127,7 @@ export const createApp = () => {
       return;
     }
 
-    logger.error({ err, path: req.originalUrl }, 'Unhandled server error');
+    logger.error({ err, path: safePath }, 'Unhandled server error');
     res.status(500).json({
       status: 'error',
       code: 'INTERNAL_SERVER_ERROR',

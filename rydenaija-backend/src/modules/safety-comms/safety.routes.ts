@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { requireAuth } from '../../middlewares/auth.middleware.js';
+import { publicTrackingLimiter } from '../../middlewares/rateLimiter.middleware.js';
 import { validateRequest } from '../../middlewares/validate.middleware.js';
 import { trackingService } from './tracking.service.js';
 import { sosService } from './sos.service.js';
@@ -8,9 +9,20 @@ import { sosService } from './sos.service.js';
 const router = Router();
 
 // Public recipient tracking endpoint (no app login required, protected by 64-char token)
-router.get('/track/:token', async (req, res, next) => {
+const trackingParamSchema = z.object({
+  params: z.object({
+    token: z.string().regex(/^[A-Za-z0-9_-]{32,128}$/, 'Invalid tracking token'),
+  }),
+});
+
+router.get('/track/:token', publicTrackingLimiter, validateRequest(trackingParamSchema), async (req, res, next) => {
   try {
-    const trackingData = await trackingService.getPublicTrackingByToken(req.params.token);
+    const token = req.params.token;
+    if (typeof token !== 'string') {
+      res.status(400).json({ status: 'error', code: 'INVALID_TOKEN', message: 'Invalid tracking token' });
+      return;
+    }
+    const trackingData = await trackingService.getPublicTrackingByToken(token);
     res.json({ status: 'success', data: trackingData });
   } catch (err) {
     next(err);

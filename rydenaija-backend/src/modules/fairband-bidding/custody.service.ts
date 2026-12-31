@@ -1,9 +1,22 @@
+import { redis } from '../../config/redis.js';
+import crypto from 'node:crypto';
 import { supabaseAdmin } from '../../config/supabase.js';
 import { AppError } from '../../utils/AppError.js';
 import { sendPushNotification } from '../../utils/push.js';
 import { getIO } from '../../sockets/index.js';
 import { chatService } from '../chat/chat.service.js';
 import { dispatchDeliveryCompletedEmail } from '../email/email.dispatchers.js';
+
+const MAX_PIN_ATTEMPTS = 5;
+const PIN_LOCKOUT_SECONDS = 15 * 60;
+
+function pinsMatch(expected: string | null | undefined, supplied: unknown): boolean {
+  if (typeof expected !== 'string' || typeof supplied !== 'string') return false;
+  const a = Buffer.from(expected.trim(), 'utf8');
+  const b = Buffer.from(supplied.trim(), 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 export class CustodyService {
   /**
@@ -33,9 +46,32 @@ export class CustodyService {
       throw new AppError(`Cannot confirm pickup from status ${delivery.status}`, 409, 'INVALID_STATE');
     }
 
-    if (delivery.pickup_pin !== params.pickupPin.trim()) {
+    const pickupAttemptKey = `pin_attempts:pickup:${delivery.id}`;
+    const pickupAttempts = await redis.incr(pickupAttemptKey);
+    const pickupTtl = await redis.ttl(pickupAttemptKey);
+    if (pickupAttempts === 1 || pickupTtl < 0) {
+      await redis.expire(pickupAttemptKey, PIN_LOCKOUT_SECONDS);
+    }
+    if (pickupAttempts > MAX_PIN_ATTEMPTS) {
+      throw new AppError(
+        'Too many invalid Pickup PIN attempts. Wait 15 minutes before trying again.',
+        429,
+        'PICKUP_PIN_LOCKED'
+      );
+    }
+
+    if (!pinsMatch(delivery.pickup_pin, params.pickupPin)) {
+      if (pickupAttempts >= MAX_PIN_ATTEMPTS) {
+        throw new AppError(
+          'Too many invalid Pickup PIN attempts. Wait 15 minutes before trying again.',
+          429,
+          'PICKUP_PIN_LOCKED'
+        );
+      }
       throw new AppError('Invalid 4-digit Pickup PIN from sender', 400, 'INVALID_PICKUP_PIN');
     }
+
+    await redis.del(pickupAttemptKey);
 
     const now = new Date().toISOString();
 
@@ -129,9 +165,32 @@ export class CustodyService {
       );
     }
 
-    if (delivery.dropoff_pin !== params.dropoffPin.trim()) {
+    const dropoffAttemptKey = `pin_attempts:dropoff:${delivery.id}`;
+    const dropoffAttempts = await redis.incr(dropoffAttemptKey);
+    const dropoffTtl = await redis.ttl(dropoffAttemptKey);
+    if (dropoffAttempts === 1 || dropoffTtl < 0) {
+      await redis.expire(dropoffAttemptKey, PIN_LOCKOUT_SECONDS);
+    }
+    if (dropoffAttempts > MAX_PIN_ATTEMPTS) {
+      throw new AppError(
+        'Too many invalid Drop-Off PIN attempts. Wait 15 minutes before trying again.',
+        429,
+        'DROPOFF_PIN_LOCKED'
+      );
+    }
+
+    if (!pinsMatch(delivery.dropoff_pin, params.dropoffPin)) {
+      if (dropoffAttempts >= MAX_PIN_ATTEMPTS) {
+        throw new AppError(
+          'Too many invalid Drop-Off PIN attempts. Wait 15 minutes before trying again.',
+          429,
+          'DROPOFF_PIN_LOCKED'
+        );
+      }
       throw new AppError('Invalid 4-digit Drop-Off PIN from recipient', 400, 'INVALID_DROPOFF_PIN');
     }
+
+    await redis.del(dropoffAttemptKey);
 
     const now = new Date().toISOString();
 

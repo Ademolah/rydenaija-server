@@ -134,6 +134,7 @@ router.post(
   '/deliveries/:deliveryId/bids/:bidId/accept',
   requireAuth,
   requireRole('SENDER', 'MERCHANT'),
+  financialActionLimiter,
   requireIdempotency,
   async (req, res, next) => {
     try {
@@ -162,6 +163,7 @@ router.post(
   '/deliveries/:deliveryId/pickup',
   requireAuth,
   requireApprovedRider,
+  financialActionLimiter,
   validateRequest(pickupSchema),
   async (req, res, next) => {
     try {
@@ -191,6 +193,7 @@ router.post(
   '/deliveries/:deliveryId/dropoff',
   requireAuth,
   requireApprovedRider,
+  financialActionLimiter,
   requireIdempotency,
   validateRequest(dropoffSchema),
   async (req, res, next) => {
@@ -214,6 +217,7 @@ router.post(
   '/deliveries/:deliveryId/cancel',
   requireAuth,
   requireRole('SENDER', 'MERCHANT'),
+  financialActionLimiter,
   requireIdempotency,
   validateRequest(cancelDeliverySchema),
   async (req, res, next) => {

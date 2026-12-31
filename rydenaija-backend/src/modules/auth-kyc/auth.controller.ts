@@ -15,9 +15,19 @@ export const bootstrapProfile = async (
     }
 
     const token = authHeader.slice(7).trim();
+    if (!token) {
+      throw new AppError('Access token is empty', 401, 'UNAUTHORIZED');
+    }
+
     const { data, error } = await supabaseAdmin.auth.getUser(token);
     if (error || !data.user) {
       throw new AppError('Invalid Supabase session token', 401, 'INVALID_TOKEN');
+    }
+
+    const verifiedEmail = data.user.email?.trim().toLowerCase();
+    const requestedEmail = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : undefined;
+    if (verifiedEmail && requestedEmail && verifiedEmail !== requestedEmail) {
+      throw new AppError('Email must match your authenticated account', 400, 'EMAIL_MISMATCH');
     }
 
     const profile = await authService.bootstrapUserProfile({
@@ -26,7 +36,7 @@ export const bootstrapProfile = async (
       firstName: req.body.firstName,
       lastName: req.body.lastName,
       fullName: req.body.fullName,
-      email: req.body.email ?? data.user.email,
+      email: verifiedEmail ?? requestedEmail,
       role: req.body.role,
     });
 

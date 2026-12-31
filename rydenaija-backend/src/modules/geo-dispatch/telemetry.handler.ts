@@ -80,16 +80,27 @@ interface CachedVehicleSpec {
   fuelType: VehicleFuelType;
 }
 
+const LOCATION_MIN_INTERVAL_MS = 1000;
+const STATUS_TOGGLE_MIN_INTERVAL_MS = 1500;
+
+const cityCodeEnum = z.enum(['LOS', 'ABV', 'PHC']);
+type SupportedCityCode = z.infer<typeof cityCodeEnum>;
+
 const locationSchema = z.object({
-  cityCode: z.enum(['LOS', 'ABV', 'PHC']),
-  lat: z.number().min(-90).max(90),
-  lng: z.number().min(-180).max(180),
-  heading: z.number().min(0).max(360).optional(),
-  speedKmh: z.number().min(0).max(200).optional(),
+  cityCode: cityCodeEnum,
+  lat: z.number().finite().min(-90).max(90),
+  lng: z.number().finite().min(-180).max(180),
+  heading: z.number().finite().min(0).max(360).optional(),
+  speedKmh: z.number().finite().min(0).max(200).optional(),
   vehicleClass: z.enum(['BIKE', 'MINI_VAN', 'TRUCK']),
   bikeType: z.enum(['MOTORCYCLE', 'BICYCLE']).optional().nullable(),
   fuelType: z.enum(['PMS', 'CNG', 'EV', 'PEDAL']).optional(),
   activeDeliveryId: z.string().uuid().optional(),
+});
+
+const statusToggleSchema = z.object({
+  isOnline: z.boolean(),
+  cityCode: cityCodeEnum,
 });
 
 async function getAuthoritativeVehicleSpec(
@@ -304,14 +315,21 @@ export const registerTelemetryHandlers = (
   socket: Socket<ClientToServerEvents, ServerToClientEvents, InterServerEvents, SocketData>
 ): void => {
   const user = socket.data.user;
+  let lastLocationAt = 0;
+  let lastToggleAt = 0;
+  let activeCityCode: SupportedCityCode | null = null;
 
   socket.on('courier:location:update', async (rawPayload) => {
     if (user.role !== 'RIDER' || !user.rider_profile_id || user.rider_kyc_status !== 'APPROVED') {
       return;
     }
 
+    const now = Date.now();
+    if (now - lastLocationAt < LOCATION_MIN_INTERVAL_MS) return;
+
     const parsed = locationSchema.safeParse(rawPayload);
     if (!parsed.success) return;
+    lastLocationAt = now;
 
     const payload = parsed.data;
 
@@ -363,7 +381,7 @@ export const registerTelemetryHandlers = (
     }
   });
 
-  socket.on('courier:status:toggle', async ({ isOnline, cityCode }) => {
+  socket.on('courier:status:toggle', async (rawPayload) => {
     if (user.role !== 'RIDER' || !user.rider_profile_id || user.rider_kyc_status !== 'APPROVED') {
       socket.emit('socket:error', {
         code: 'RIDER_UNAPPROVED',
@@ -372,16 +390,102 @@ export const registerTelemetryHandlers = (
       return;
     }
 
-    await supabaseAdmin
-      .from('rider_profiles')
-      .update({ is_online: isOnline })
-      .eq('id', user.rider_profile_id);
+    const now = Date.now();
+    if (now - lastToggleAt < STATUS_TOGGLE_MIN_INTERVAL_MS) return;
 
-    if (isOnline) {
-      await socket.join(`city:${cityCode}:riders`);
-    } else {
-      await socket.leave(`city:${cityCode}:riders`);
-      await geoService.removeCourierFromRadar(user.rider_profile_id, cityCode);
+    const parsed = statusToggleSchema.safeParse(rawPayload);
+    if (!parsed.success) {
+      socket.emit('socket:error', {
+        code: 'INVALID_STATUS_PAYLOAD',
+        message: 'Invalid online status update payload.',
+      });
+      return;
     }
+    lastToggleAt = now;
+
+    const { isOnline, cityCode } = parsed.data;
+
+    try {
+      if (isOnline) {
+        const [{ data: liveUser }, { data: liveRider }] = await Promise.all([
+          supabaseAdmin
+            .from('users')
+            .select('is_active, deleted_at')
+            .eq('id', user.id)
+            .maybeSingle(),
+          supabaseAdmin
+            .from('rider_profiles')
+            .select('kyc_status')
+            .eq('id', user.rider_profile_id)
+            .maybeSingle(),
+        ]);
+
+        const stillAllowed =
+          Boolean(liveUser?.is_active) &&
+          !liveUser?.deleted_at &&
+          liveRider?.kyc_status === 'APPROVED';
+
+        if (!stillAllowed) {
+          user.rider_kyc_status = liveRider?.kyc_status;
+          if (activeCityCode) {
+            await socket.leave(`city:${activeCityCode}:riders`);
+            await geoService.removeCourierFromRadar(user.rider_profile_id, activeCityCode);
+            activeCityCode = null;
+          }
+          await supabaseAdmin
+            .from('rider_profiles')
+            .update({ is_online: false })
+            .eq('id', user.rider_profile_id);
+          socket.emit('socket:error', {
+            code: 'RIDER_UNAPPROVED',
+            message: 'Your account is not eligible to go online.',
+          });
+          return;
+        }
+      }
+
+      const { error: updateError } = await supabaseAdmin
+        .from('rider_profiles')
+        .update({ is_online: isOnline })
+        .eq('id', user.rider_profile_id);
+
+      if (updateError) {
+        logger.error({ err: updateError, riderId: user.rider_profile_id }, 'Rider status update failed');
+        socket.emit('socket:error', {
+          code: 'STATUS_UPDATE_FAILED',
+          message: 'Could not update availability right now.',
+        });
+        return;
+      }
+
+      if (isOnline) {
+        if (activeCityCode && activeCityCode !== cityCode) {
+          await socket.leave(`city:${activeCityCode}:riders`);
+          await geoService.removeCourierFromRadar(user.rider_profile_id, activeCityCode);
+        }
+        await socket.join(`city:${cityCode}:riders`);
+        activeCityCode = cityCode;
+      } else {
+        if (activeCityCode && activeCityCode !== cityCode) {
+          await socket.leave(`city:${activeCityCode}:riders`);
+          await geoService.removeCourierFromRadar(user.rider_profile_id, activeCityCode);
+        }
+        await socket.leave(`city:${cityCode}:riders`);
+        await geoService.removeCourierFromRadar(user.rider_profile_id, cityCode);
+        activeCityCode = null;
+      }
+    } catch (err) {
+      logger.error({ err, riderId: user.rider_profile_id }, 'Courier status toggle error');
+      socket.emit('socket:error', {
+        code: 'STATUS_UPDATE_FAILED',
+        message: 'Could not update availability right now.',
+      });
+    }
+  });
+
+  socket.on('disconnect', () => {
+    activeCityCode = null;
+    lastLocationAt = 0;
+    lastToggleAt = 0;
   });
 };

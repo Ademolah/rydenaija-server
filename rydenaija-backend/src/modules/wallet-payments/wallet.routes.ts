@@ -5,23 +5,19 @@ import { financialActionLimiter } from '../../middlewares/rateLimiter.middleware
 import { requireIdempotency } from '../../middlewares/idempotency.middleware.js';
 import { validateRequest } from '../../middlewares/validate.middleware.js';
 import { supabaseAdmin } from '../../config/supabase.js';
+import { redis } from '../../config/redis.js';
 import { AppError } from '../../utils/AppError.js';
 import { computeNameMatchStatus } from '../../utils/crypto.js';
 import { ledgerService } from './ledger.service.js';
 import { paystackService } from './paystack.service.js';
 import { podEscrowService } from './pod-escrow.service.js';
-import { handlePaystackWebhook } from './webhook.controller.js';
-
 const router = Router();
-
-// Paystack Webhook (also mounted above globalApiLimiter in src/app.ts)
-router.post('/webhooks/paystack', handlePaystackWebhook);
 
 router.get('/summary', requireAuth, async (req, res, next) => {
   try {
     const { data: wallet } = await supabaseAdmin
       .from('wallets')
-      .select('*')
+      .select('id, user_id, available_balance, escrow_balance, currency, is_frozen, created_at, updated_at')
       .eq('user_id', req.user!.id)
       .maybeSingle();
 
@@ -29,7 +25,7 @@ router.get('/summary', requireAuth, async (req, res, next) => {
       wallet
         ? supabaseAdmin
             .from('ledger_transactions')
-            .select('*')
+            .select('id, wallet_id, delivery_id, tx_type, direction, amount, balance_before, balance_after, reference, metadata, created_at')
             .eq('wallet_id', wallet.id)
             .order('created_at', { ascending: false })
             .limit(30)
@@ -346,31 +342,87 @@ router.post(
 
 // DVA provisioning (preserved for Phase 2)
 router.post('/dva/provision', requireAuth, financialActionLimiter, async (req, res, next) => {
+  const riderProfileId = req.user!.rider_profile_id;
+  if (!riderProfileId) {
+    next(
+      new AppError(
+        'A rider profile is required to provision a dedicated virtual account.',
+        403,
+        'RIDER_PROFILE_REQUIRED'
+      )
+    );
+    return;
+  }
+
+  const lockKey = `dva:provision:${req.user!.id}`;
+  let lockAcquired = false;
+
   try {
+    const acquired = await redis.set(lockKey, '1', 'EX', 30, 'NX');
+    if (acquired !== 'OK') {
+      throw new AppError(
+        'A virtual account setup request is already in progress. Please wait a moment.',
+        409,
+        'DVA_PROVISION_IN_PROGRESS'
+      );
+    }
+    lockAcquired = true;
+
+    const { data: existingRider, error: lookupError } = await supabaseAdmin
+      .from('rider_profiles')
+      .select('dva_account_number, dva_bank_name')
+      .eq('id', riderProfileId)
+      .maybeSingle();
+
+    if (lookupError) {
+      throw lookupError;
+    }
+    if (!existingRider) {
+      throw new AppError('Rider profile not found.', 404, 'RIDER_PROFILE_NOT_FOUND');
+    }
+
+    if (existingRider.dva_account_number && existingRider.dva_bank_name) {
+      res.status(200).json({
+        status: 'success',
+        data: {
+          accountNumber: existingRider.dva_account_number,
+          bankName: existingRider.dva_bank_name,
+          accountName: req.user!.full_name,
+        },
+      });
+      return;
+    }
+
     const parts = req.user!.full_name.trim().split(/\s+/);
     const firstName = parts[0] ?? 'Senddly';
     const lastName = parts.slice(1).join(' ') || 'Partner';
 
     const dva = await paystackService.createDedicatedVirtualAccount({
-      email: req.user!.email ?? `${req.user!.id}@rydenaija.ng`,
+      email: req.user!.email ?? `${req.user!.id}@senddly.com`,
       firstName,
       lastName,
       phone: req.user!.phone_number,
     });
 
-    if (req.user!.rider_profile_id) {
-      await supabaseAdmin
-        .from('rider_profiles')
-        .update({
-          dva_account_number: dva.accountNumber,
-          dva_bank_name: dva.bankName,
-        })
-        .eq('id', req.user!.rider_profile_id);
+    const { error: updateError } = await supabaseAdmin
+      .from('rider_profiles')
+      .update({
+        dva_account_number: dva.accountNumber,
+        dva_bank_name: dva.bankName,
+      })
+      .eq('id', riderProfileId);
+
+    if (updateError) {
+      throw updateError;
     }
 
     res.status(201).json({ status: 'success', data: dva });
   } catch (err) {
     next(err);
+  } finally {
+    if (lockAcquired) {
+      await redis.del(lockKey).catch(() => undefined);
+    }
   }
 });
 

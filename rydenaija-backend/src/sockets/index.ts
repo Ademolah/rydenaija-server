@@ -1,6 +1,6 @@
 import type { Server as HttpServer } from 'node:http';
 import { Server } from 'socket.io';
-import { env } from '../config/env.js';
+import { getAllowedCorsOrigins } from '../config/cors.js';
 import { logger } from '../config/logger.js';
 import { supabaseAdmin } from '../config/supabase.js';
 import type { UserRole } from '../types/express.js';
@@ -14,7 +14,6 @@ import type {
 import { registerBiddingSocketHandlers } from '../modules/fairband-bidding/bidding.socket.js';
 import { registerTelemetryHandlers } from '../modules/geo-dispatch/telemetry.handler.js';
 import { registerChatSocketHandlers } from '../modules/chat/chat.socket.js';
-
 
 export type TypedSocketServer = Server<
   ClientToServerEvents,
@@ -33,19 +32,24 @@ export const getIO = (): TypedSocketServer => {
 };
 
 export const initSocketServer = (httpServer: HttpServer): TypedSocketServer => {
+  const allowedOrigins = getAllowedCorsOrigins();
+
   const io: TypedSocketServer = new Server(httpServer, {
     cors: {
-      origin: env.CORS_ORIGIN.split(',').map((o) => o.trim()),
+      origin: allowedOrigins,
       credentials: true,
     },
+    serveClient: false,
+    perMessageDeflate: false,
+    maxHttpBufferSize: 1e5,
     pingTimeout: 20000,
     pingInterval: 10000,
   });
 
-  // Authenticate every WebSocket handshake against Supabase Auth
   io.use(async (socket, next) => {
     try {
-      const token = socket.handshake.auth?.token as string | undefined;
+      const rawToken = socket.handshake.auth?.token;
+      const token = typeof rawToken === 'string' ? rawToken.trim() : '';
       if (!token) {
         return next(new Error('Authentication token required'));
       }
@@ -57,12 +61,12 @@ export const initSocketServer = (httpServer: HttpServer): TypedSocketServer => {
 
       const { data: profile } = await supabaseAdmin
         .from('users')
-        .select('id, phone_number, email,first_name, last_name, full_name, role, kyc_tier, is_active')
+        .select('id, phone_number, email, first_name, last_name, full_name, role, kyc_tier, is_active, deleted_at')
         .eq('id', authData.user.id)
         .single();
 
-      if (!profile || !profile.is_active) {
-        return next(new Error('Account inactive or uninitialized'));
+      if (!profile || !profile.is_active || profile.deleted_at) {
+        return next(new Error('Account inactive, deleted, or uninitialized'));
       }
 
       let riderProfileId: string | undefined;
@@ -108,7 +112,7 @@ export const initSocketServer = (httpServer: HttpServer): TypedSocketServer => {
     registerTelemetryHandlers(io, socket);
     registerBiddingSocketHandlers(io, socket);
     registerChatSocketHandlers(io, socket);
-    
+
     socket.on('disconnect', (reason) => {
       logger.debug({ userId: user.id, reason }, 'Socket client disconnected');
     });

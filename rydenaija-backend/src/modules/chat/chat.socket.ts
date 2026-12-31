@@ -12,6 +12,12 @@ import { chatService } from './chat.service.js';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TYPING_THROTTLE_MS = 800;
+const MAX_JOINED_CHAT_ROOMS = 25;
+const JOIN_WINDOW_MS = 10_000;
+const MAX_JOINS_PER_WINDOW = 20;
+
+const isUuid = (value: unknown): value is string =>
+  typeof value === 'string' && UUID_PATTERN.test(value);
 
 export const registerChatSocketHandlers = (
   _io: TypedSocketServer,
@@ -20,10 +26,30 @@ export const registerChatSocketHandlers = (
   const user = socket.data.user;
   const joinedRoles = new Map<string, ChatViewerRole>();
   const lastTypingEmit = new Map<string, number>();
+  let joinWindowStart = Date.now();
+  let joinAttempts = 0;
 
   socket.on('chat:room:join', async (deliveryId, ack) => {
-    if (!user?.id || !deliveryId || !UUID_PATTERN.test(deliveryId)) {
-      ack?.({ ok: false, error: 'Invalid delivery ID' });
+    const reply = typeof ack === 'function' ? ack : undefined;
+
+    if (!user?.id || !isUuid(deliveryId)) {
+      reply?.({ ok: false, error: 'Invalid delivery ID' });
+      return;
+    }
+
+    const now = Date.now();
+    if (now - joinWindowStart > JOIN_WINDOW_MS) {
+      joinWindowStart = now;
+      joinAttempts = 0;
+    }
+    joinAttempts += 1;
+    if (joinAttempts > MAX_JOINS_PER_WINDOW) {
+      reply?.({ ok: false, error: 'Too many room join attempts' });
+      return;
+    }
+
+    if (!joinedRoles.has(deliveryId) && joinedRoles.size >= MAX_JOINED_CHAT_ROOMS) {
+      reply?.({ ok: false, error: 'Maximum active chat rooms reached' });
       return;
     }
 
@@ -33,7 +59,7 @@ export const registerChatSocketHandlers = (
       await socket.join(room);
       joinedRoles.set(deliveryId, viewerRole);
 
-      ack?.({
+      reply?.({
         ok: true,
         chatState: access.chatState,
         canSend: access.canSend,
@@ -41,20 +67,23 @@ export const registerChatSocketHandlers = (
       });
     } catch (err) {
       const message = err instanceof AppError ? err.message : 'Unable to join chat room';
-      ack?.({ ok: false, error: message });
+      reply?.({ ok: false, error: message });
     }
   });
 
   socket.on('chat:room:leave', async (deliveryId) => {
-    if (!deliveryId || !UUID_PATTERN.test(deliveryId)) return;
+    if (!isUuid(deliveryId)) return;
     joinedRoles.delete(deliveryId);
     lastTypingEmit.delete(deliveryId);
     await socket.leave(getChatRoom(deliveryId));
   });
 
   socket.on('chat:typing', (payload) => {
-    const deliveryId = payload?.deliveryId;
-    if (!user?.id || !deliveryId || !UUID_PATTERN.test(deliveryId)) return;
+    const deliveryId =
+      payload && typeof payload === 'object'
+        ? (payload as { deliveryId?: unknown }).deliveryId
+        : undefined;
+    if (!user?.id || !isUuid(deliveryId)) return;
 
     const room = getChatRoom(deliveryId);
     const role = joinedRoles.get(deliveryId);
