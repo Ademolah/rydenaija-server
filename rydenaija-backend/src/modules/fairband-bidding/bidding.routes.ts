@@ -345,4 +345,25 @@ router.get(
   }
 );
 
+router.get(
+  '/deliveries/:deliveryId/request',
+  requireAuth,
+  requireApprovedRider,
+  validateRequest(deliveryIdParamsSchema),
+  async (req, res, next) => {
+    try {
+      const result = await biddingService.getOpenDeliveryRequestForRider(
+        req.params.deliveryId as string
+      );
+      if (!result.ok) {
+        throw new AppError(result.message, result.status, result.code);
+      }
+
+      res.json({ status: 'success', data: result.request });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 export default router;

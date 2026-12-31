@@ -198,6 +198,83 @@ export class BiddingService {
   }
 
   /**
+   * Fetches a single open delivery request for an approved courier tapping a NEW_REQUEST push.
+   * Returns only broadcast-safe fields matching delivery:new_request.
+   */
+  async getOpenDeliveryRequestForRider(deliveryId: string): Promise<
+    | {
+        ok: true;
+        request: {
+          deliveryId: string;
+          trackingCode: string;
+          deliveryMode: 'EXPRESS' | 'SMART_BATCH';
+          packageCategory: string;
+          pickupAddress: string;
+          dropoffAddress: string;
+          distanceKm: number;
+          senderOfferFee: number;
+          fairbandFloor: number;
+          fairbandCeiling: number;
+          isPod: boolean;
+        };
+      }
+    | {
+        ok: false;
+        status: 404 | 409;
+        code: string;
+        message: string;
+      }
+  > {
+    const { data: delivery, error } = await supabaseAdmin
+      .from('deliveries')
+      .select(
+        'id, tracking_code, delivery_mode, package_category, pickup_address, dropoff_address, distance_km, sender_offer_fee, fairband_floor, fairband_ceiling, is_pod, status'
+      )
+      .eq('id', deliveryId)
+      .maybeSingle();
+
+    if (error) {
+      throw error;
+    }
+
+    if (!delivery) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'DELIVERY_NOT_FOUND',
+        message: 'Delivery request not found.',
+      };
+    }
+
+    if (delivery.status !== 'FAIRBAND_OPEN') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DELIVERY_NOT_OPEN',
+        message: 'This delivery request is no longer available.',
+      };
+    }
+
+    return {
+      ok: true,
+      request: {
+        deliveryId: delivery.id,
+        trackingCode: delivery.tracking_code,
+        deliveryMode:
+          delivery.delivery_mode === 'SMART_BATCH' ? 'SMART_BATCH' : 'EXPRESS',
+        packageCategory: delivery.package_category,
+        pickupAddress: delivery.pickup_address,
+        dropoffAddress: delivery.dropoff_address,
+        distanceKm: Number(delivery.distance_km),
+        senderOfferFee: Number(delivery.sender_offer_fee),
+        fairbandFloor: Number(delivery.fairband_floor),
+        fairbandCeiling: Number(delivery.fairband_ceiling),
+        isPod: Boolean(delivery.is_pod),
+      },
+    };
+  }
+
+  /**
    * Submits a binding counter-offer from an approved courier.
    * Enforces bicycle distance & fragile-cargo eligibility server-side.
    */
