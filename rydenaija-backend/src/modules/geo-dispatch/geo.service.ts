@@ -2,7 +2,7 @@ import { latLngToCell, gridDisk } from 'h3-js';
 import { redis } from '../../config/redis';
 
 const H3_RESOLUTION = 8; // ~0.74 km² hexes ideal for Lagos/Abuja urban dispatch
-const COURIER_HEARTBEAT_TTL_SEC = 45;
+const COURIER_HEARTBEAT_TTL_SEC = 1800;
 
 export type CityCode = 'LOS' | 'ABV' | 'PHC';
 export type VehicleClass = 'BIKE' | 'MINI_VAN' | 'TRUCK';
@@ -34,7 +34,7 @@ function resolveBikeGeoKey(
 
 export class GeoService {
   /**
-   * Stores a courier's live GPS coordinate in Redis GEO index + H3 hex zone with 45s heartbeat TTL.
+   * Stores a courier's live GPS coordinate in Redis GEO index + H3 hex zone with 30m heartbeat TTL.
    * Motorcycles stay on :BIKE, pedal bicycles use :BICYCLE, and electric bicycles use :EBIKE.
    */
   async updateCourierLocation(params: {

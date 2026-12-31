@@ -174,7 +174,7 @@ export class BiddingService {
           title: 'New delivery request nearby',
           body: `${delivery.pickup_address} → ${delivery.dropoff_address} · ₦${Number(delivery.sender_offer_fee).toLocaleString('en-NG')}`,
           data: { deliveryId: delivery.id, type: 'NEW_REQUEST' },
-          channelId: 'ride-requests-v1',
+          channelId: 'ride-requests-v2',
           priority: 'high',
           sound: 'ride_request.wav',
           ttl: 120,
