@@ -4,14 +4,21 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  CreditCard,
   Loader2,
   LogOut,
+  Navigation,
+  Package,
   RefreshCw,
   Search,
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { ActiveDeliveriesView } from './components/ActiveDeliveriesView';
 import { ApplicationDetail } from './components/ApplicationDetail';
+import { LiveRadarView } from './components/LiveRadarView';
+import { OpsOverviewBar, type OpsTabKey } from './components/OpsOverviewBar';
+import { PayoutsQueueView } from './components/PayoutsQueueView';
 import { LoginView } from './components/LoginView';
 import { ReadinessBadge, StatusBadge } from './components/StatusBadge';
 import {
@@ -32,6 +39,13 @@ import type {
   RiderStatusFilter,
   RiderStatusSummary,
 } from './types/admin';
+
+const NAV_TABS = [
+  { key: 'radar', label: 'Live Radar', subtitle: 'Live Fleet Tracking', Icon: Navigation },
+  { key: 'deliveries', label: 'Active Deliveries', subtitle: 'Ongoing Dispatch Board', Icon: Package },
+  { key: 'kyc', label: 'Rider KYC', subtitle: 'Rider KYC Approvals', Icon: ShieldCheck },
+  { key: 'payouts', label: 'Payouts', subtitle: 'Finance & Payouts Queue', Icon: CreditCard },
+] as const;
 
 const STATUS_TABS: Array<{ key: RiderStatusFilter; label: string }> = [
   { key: 'UNDER_REVIEW', label: 'Under Review' },
@@ -55,6 +69,7 @@ export default function App() {
   const [adminUser, setAdminUser] = useState<AuthUser | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
+  const [activeTab, setActiveTab] = useState('radar' as OpsTabKey);
 
   const [statusFilter, setStatusFilter] =
     useState<RiderStatusFilter>('UNDER_REVIEW');
@@ -349,6 +364,8 @@ export default function App() {
     return summary.counts[key] ?? 0;
   };
 
+  const activeNav = NAV_TABS.find((tab) => tab.key === activeTab) ?? NAV_TABS[0];
+
   if (booting) {
     return (
       <div className="min-h-screen bg-canvas flex flex-col items-center justify-center text-gray-500">
@@ -372,7 +389,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-canvas flex flex-col">
       {/* Top Bar */}
-      <header className="sticky top-0 z-20 bg-white border-b border-gray-200">
+      <header className="sticky top-0 z-[1100] bg-white border-b border-gray-200">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-obsidian text-white flex items-center justify-center shrink-0">
@@ -383,7 +400,7 @@ export default function App() {
                 Senddly Admin
               </p>
               <p className="text-xs text-gray-500 truncate">
-                Rider KYC Approvals
+                {activeNav.subtitle}
               </p>
             </div>
           </div>
@@ -396,17 +413,19 @@ export default function App() {
               <p className="text-[11px] text-gray-500">{adminUser.email}</p>
             </div>
 
-            <button
-              type="button"
-              onClick={handleRefreshAll}
-              disabled={loadingQueue}
-              className="h-9 px-3 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 inline-flex items-center gap-1.5 disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${loadingQueue ? 'animate-spin' : ''}`}
-              />
-              <span className="hidden sm:inline">Refresh</span>
-            </button>
+            {activeTab === 'kyc' ? (
+              <button
+                type="button"
+                onClick={handleRefreshAll}
+                disabled={loadingQueue}
+                className="h-9 px-3 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${loadingQueue ? 'animate-spin' : ''}`}
+                />
+                <span className="hidden sm:inline">Refresh</span>
+              </button>
+            ) : null}
 
             <button
               type="button"
@@ -418,6 +437,31 @@ export default function App() {
             </button>
           </div>
         </div>
+        <nav
+          aria-label="Operations sections"
+          className="border-t border-gray-100 bg-white"
+        >
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 flex items-center gap-1 overflow-x-auto py-2">
+            {NAV_TABS.map(({ key, label, Icon }) => {
+              const active = activeTab === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setActiveTab(key)}
+                  className={`shrink-0 h-9 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                    active
+                      ? 'bg-obsidian text-white'
+                      : 'text-gray-600 hover:bg-gray-100 hover:text-obsidian'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
       </header>
 
       <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 flex-1 space-y-5">
@@ -448,6 +492,20 @@ export default function App() {
           </div>
         ) : null}
 
+        <OpsOverviewBar onNavigate={setActiveTab} />
+
+        {activeTab === 'radar' ? (
+          <div className="relative z-0 isolate">
+            <LiveRadarView />
+          </div>
+        ) : null}
+
+        {activeTab === 'deliveries' ? <ActiveDeliveriesView /> : null}
+
+        {activeTab === 'payouts' ? <PayoutsQueueView /> : null}
+
+        {activeTab === 'kyc' ? (
+          <>
         {/* Status Summary Tabs */}
         <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
           {STATUS_TABS.map((tab) => {
@@ -640,6 +698,8 @@ export default function App() {
             />
           </div>
         </section>
+          </>
+        ) : null}
       </main>
     </div>
   );

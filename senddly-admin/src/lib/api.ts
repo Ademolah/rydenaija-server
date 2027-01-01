@@ -8,7 +8,7 @@ import type {
 } from '../types/admin';
 
 const rawBase =
-  import.meta.env.VITE_API_BASE_URL?.trim() || 'http://localhost:3000/api/v1';
+  import.meta.env.VITE_API_BASE_URL?.trim() || 'http://localhost:4000/api/v1';
 
 export const API_BASE_URL = rawBase.replace(/\/+$/, '');
 

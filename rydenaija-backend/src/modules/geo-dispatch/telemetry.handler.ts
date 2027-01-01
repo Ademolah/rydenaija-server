@@ -350,6 +350,22 @@ export const registerTelemetryHandlers = (
         heading: payload.heading,
       });
 
+        (io as unknown as { to: (r: string) => { emit: (e: string, p: unknown) => void } })
+          .to('admin:live')
+          .emit('admin:courier_telemetry', {
+            riderProfileId: user.rider_profile_id,
+            fullName: user.full_name,
+            cityCode: payload.cityCode,
+            vehicleClass: spec.vehicleClass,
+            bikeType: spec.bikeType,
+            fuelType: spec.fuelType,
+            lat: payload.lat,
+            lng: payload.lng,
+            heading: payload.heading ?? null,
+            activeDeliveryId: payload.activeDeliveryId ?? null,
+            timestamp: new Date().toISOString(),
+          });
+
       if (payload.activeDeliveryId) {
         const ownsActiveDelivery = await verifyCourierOwnsActiveDelivery(
           payload.activeDeliveryId,

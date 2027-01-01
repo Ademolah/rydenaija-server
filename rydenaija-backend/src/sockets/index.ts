@@ -107,6 +107,9 @@ export const initSocketServer = (httpServer: HttpServer): TypedSocketServer => {
   io.on('connection', (socket) => {
     const user = socket.data.user;
     void socket.join(`user:${user.id}`);
+    if (user.role === 'ADMIN') {
+      void socket.join('admin:live');
+    }
     logger.debug({ userId: user.id, role: user.role }, 'Socket client connected');
 
     registerTelemetryHandlers(io, socket);
